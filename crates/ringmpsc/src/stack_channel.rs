@@ -676,10 +676,14 @@ impl<T, const N: usize, const P: usize> StackProducer<'_, T, N, P> {
         }
     }
 
-    /// Batch send: copies as many of `items` as fit now, in order, and
-    /// returns how many. It doesn't wait for space, so it may send fewer than
-    /// `items.len()` (0 if the ring is full or closed); send the rest later.
-    /// A batch larger than the ring's capacity sends up to the free space.
+    /// Batch send: copies `items` in order and returns how many it sent.
+    ///
+    /// It keeps reserving until the whole batch is sent or a reserve finds
+    /// the ring full or closed, and never waits for space. So it may send
+    /// fewer than `items.len()` (0 if the ring is full or closed): send the
+    /// rest later. With a consumer draining at the same time, one call can
+    /// send more than was free when it started, up to the whole batch, even
+    /// a batch larger than the capacity.
     #[inline]
     pub fn send(&self, items: &[T]) -> usize
     where
@@ -700,6 +704,8 @@ impl<T, const N: usize, const P: usize> StackProducer<'_, T, N, P> {
             unsafe {
                 if let Some((ptr, len)) = self.channel.rings[self.id].reserve_up_to(items.len() - sent) {
                     let to_copy = len.min(items.len() - sent);
+                    // INV-RES-01: at least one slot reserved, items remain.
+                    crate::invariants::debug_assert_reservation_progress!(to_copy);
                     std::ptr::copy_nonoverlapping(items.as_ptr().add(sent), ptr, to_copy);
                     self.commit(to_copy);
                     sent += to_copy;

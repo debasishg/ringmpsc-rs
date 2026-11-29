@@ -639,10 +639,14 @@ impl<T, A: BufferAllocator> Producer<T, A> {
         unsafe { self.channel.rings[self.id].push_shared(item) }
     }
 
-    /// Batch send: copies as many of `items` as fit now, in order, and
-    /// returns how many. It doesn't wait for space, so it may send fewer than
-    /// `items.len()` (0 if the ring is full or closed); send the rest later.
-    /// A batch larger than the ring's capacity sends up to the free space.
+    /// Batch send: copies `items` in order and returns how many it sent.
+    ///
+    /// It keeps reserving until the whole batch is sent or a reserve finds
+    /// the ring full or closed, and never waits for space. So it may send
+    /// fewer than `items.len()` (0 if the ring is full or closed): send the
+    /// rest later. With a consumer draining at the same time, one call can
+    /// send more than was free when it started, up to the whole batch, even
+    /// a batch larger than the capacity. Counts as one batch in the metrics.
     #[inline]
     pub fn send(&self, items: &[T]) -> usize
     where
@@ -842,5 +846,19 @@ mod tests {
         assert!(p.reserve(7).is_none(), "6 free: reserve(7) must not shrink to fit");
         assert!(p.reserve(17).is_none(), "more than the capacity");
         assert_eq!(p.reserve(6).expect("6 slots are free").len(), 6);
+    }
+
+    #[test]
+    fn send_across_the_wrap_counts_one_batch() {
+        // 8 slots, metrics on.
+        let ch = Channel::<u64>::new(Config::new(3, 1, true));
+        let p = ch.register().expect("register producer");
+        assert_eq!(p.send(&[0; 6]), 6);
+        assert_eq!(drain(&ch).len(), 6);
+        // Tail at 6: this send commits twice (2 slots, then 6).
+        assert_eq!(p.send(&[0; 8]), 8);
+        let m = ch.metrics();
+        assert_eq!(m.messages_sent, 14);
+        assert_eq!(m.batches_sent, 2, "one batch per send call, not per commit");
     }
 }

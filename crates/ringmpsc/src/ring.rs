@@ -514,7 +514,7 @@ impl<T, A: BufferAllocator> Ring<T, A> {
     /// # TLA+ Action: `ProducerWrite`
     /// Pre:  `(tail - head) < Capacity`
     /// Post: `tail' = tail + n`, data published via Release store
-    pub(crate) fn commit_internal(&self, n: usize) {
+    pub(crate) fn commit_internal(&self, n: usize, count_batch: bool) {
         let tail = self.tail.load(Ordering::Relaxed);
         let new_tail = tail.wrapping_add(n as u64);
         let head = self.head.load(Ordering::Relaxed);
@@ -532,7 +532,9 @@ impl<T, A: BufferAllocator> Ring<T, A> {
 
         if self.config.enable_metrics {
             self.metrics.add_messages_sent(n as u64);
-            self.metrics.add_batches_sent(1);
+            if count_batch {
+                self.metrics.add_batches_sent(1);
+            }
         }
     }
 
@@ -1044,10 +1046,14 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         })
     }
 
-    /// Batch send: copies as many of `items` as fit now, in order, and
-    /// returns how many. It doesn't wait for space, so it may send fewer than
-    /// `items.len()` (0 if the ring is full or closed); send the rest later.
-    /// A batch larger than the ring's capacity sends up to the free space.
+    /// Batch send: copies `items` in order and returns how many it sent.
+    ///
+    /// It keeps reserving until the whole batch is sent or a reserve finds
+    /// the ring full or closed, and never waits for space. So it may send
+    /// fewer than `items.len()` (0 if the ring is full or closed): send the
+    /// rest later. With a consumer draining at the same time, one call can
+    /// send more than was free when it started, up to the whole batch, even
+    /// a batch larger than the capacity. Counts as one batch in the metrics.
     pub fn send(&mut self, items: &[T]) -> usize
     where
         T: Copy,
@@ -1077,11 +1083,15 @@ impl<T, A: BufferAllocator> Ring<T, A> {
                 break; // full or closed
             };
             let written = reservation.extend_from_slice(&items[sent..]);
-            // A reservation holds at least one slot (INV-RES-01) and items
+            // INV-RES-01: a reservation holds at least one slot and items
             // remain, so every pass makes progress.
-            debug_assert!(written > 0);
-            reservation.commit();
+            crate::invariants::debug_assert_reservation_progress!(written);
+            reservation.commit_uncounted();
             sent += written;
+        }
+        // One batch per `send` call, however many passes it took.
+        if sent > 0 && self.config.enable_metrics {
+            self.metrics.add_batches_sent(1);
         }
         sent
     }

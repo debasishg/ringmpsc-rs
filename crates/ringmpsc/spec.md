@@ -192,7 +192,13 @@ Head never passes tail: `advance(n)` requires `n ≤ tail - head`.
 ## 6. Reservation Invariants
 
 ### INV-RES-01: Partial Reservation
-`reserve(n)` may return a `Reservation` with `len() < n` due to buffer wrap-around. The ring provides contiguous slices only.
+`reserve(n)` may return a `Reservation` with `len() < n` due to buffer wrap-around. The ring provides contiguous slices only. Apart from that, `reserve(n)` is all-or-nothing on free space: it returns `None` unless `n` slots are free.
+
+A reservation is never empty: `Some` holds at least one slot.
+
+The crate-internal `reserve_up_to(n)` (`Ring::reserve_up_to_shared`, `StackRing::reserve_up_to`) may also come up short because fewer than `n` slots are free. It reserves `min(n, free space, capacity)` (and still stops at the end of the buffer) and returns `None` only when nothing is free, `n` is 0, or the ring is closed. Batch `send` loops over it, so a batch larger than the free space sends what fits (#50). Both sizes stay within `free_space`, which is what `make_reservation`'s safety argument (`reservation_disjoint`) needs.
+
+**Verified by**: `debug_assert_reservation_progress!` in both batch `send` loops (every pass writes at least one item), and the #50 unit and Miri tests (`send_*`, `reserve_is_still_all_or_nothing`, `miri_*_send_larger_than_free_space_across_the_wrap`).
 
 **Critical Pattern**:
 ```rust
@@ -271,7 +277,7 @@ The registered producer count never exceeds `max_producers` (`P` for `StackChann
 ### INV-CH-05: Lossless Close (send gates)
 For code that sends through producers and reports success to its callers: every send that got a section from `SendGates::begin` commits before the consumer's final drain, so that drain sees its item. A send whose `begin` comes after `SendGates::close` gets `None` and sends nothing.
 
-**Enforced by**: `src/gate.rs`. One word per producer id, each on its own cache line, so a send touches only its own producer's line. `begin` is `compare_exchange(0, IN_SECTION)` (Relaxed on success, which reads only the initial 0 or the producer's own earlier end; Acquire on failure, pairing with `close`), the section's end is `fetch_and(!IN_SECTION)` (Release), and `close` is `fetch_or(CLOSED)` (Release) on every gate. These are read-modify-writes on one word per gate, so for each gate the open and the close are ordered: an open after the close fails, and an open before it shows `IN_SECTION` until its end. The consumer's final drain waits for `is_quiet()` (every gate exactly `CLOSED`, Acquire), which reads from a release sequence headed by each section's end, so it sees every commit. Sections are one non-blocking reserve and commit, never a wait for space.
+**Enforced by**: `src/gate.rs`. One word per producer id, each on its own cache line, so a send touches only its own producer's line. `begin` is `compare_exchange(0, IN_SECTION)` (Relaxed on success, which reads only the initial 0 or the producer's own earlier end; Acquire on failure, pairing with `close`), the section's end is `fetch_and(!IN_SECTION)` (Release), and `close` is `fetch_or(CLOSED)` (Release) on every gate. These are read-modify-writes on one word per gate, so for each gate the open and the close are ordered: an open after the close fails, and an open before it shows `IN_SECTION` until its end. The consumer's final drain waits for `is_quiet()` (every gate exactly `CLOSED`, Acquire), which reads from a release sequence headed by each section's end, so it sees every commit. Sections are short and never wait for space: one non-blocking reserve and commit, or, for a batch `send`, a run of them that ends when the batch is sent or a reserve finds the ring full or closed.
 
 ### INV-CH-06: Wake Flag (no lost consumer wake-up)
 For a consumer that parks when its rings are empty and producers that wake it only when it may be parked: after a commit, either the consumer's last recheck before parking sees the item, or the producer sees that the consumer may be parked and wakes it.
@@ -301,7 +307,7 @@ consumer: flag = 1;          fence(SeqCst);  recheck rings;  park
 | INV-INIT-03 | Structural (borrow checker) | N/A (structural) |
 | INV-SW-* | [tests/loom_tests.rs](tests/loom_tests.rs) (exhaustive interleavings) | N/A (verified by Loom) |
 | INV-ORD-* | [tests/loom_tests.rs](tests/loom_tests.rs) | N/A (verified by Loom) |
-| INV-RES-01 | API design, tested | N/A (API design) |
+| INV-RES-01 | `prop_partial_reservation`; #50 tests (`send_*`, `reserve_is_still_all_or_nothing`, `miri_*_send_larger_than_free_space_across_the_wrap`) | `invariants.rs` → `ring.rs`, `stack_channel.rs` (`debug_assert_reservation_progress!` in batch `send`) |
 | INV-RES-02 | Structural (Drop impl) | N/A (structural) |
 | INV-RES-03 | [tests/miri_tests.rs](tests/miri_tests.rs) | `invariants.rs` → `reservation.rs` |
 | INV-DROP-01 | [tests/miri_tests.rs](tests/miri_tests.rs) + manual review | `invariants.rs` → `ring.rs`, `stack_ring.rs` `Drop` impls |

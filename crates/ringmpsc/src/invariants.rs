@@ -375,6 +375,27 @@ macro_rules! debug_assert_wake_flag_owned {
 }
 
 // =============================================================================
+// INV-RES-01: Partial Reservation (batch send progress)
+// =============================================================================
+
+/// Assert that a pass of a batch `send` loop wrote at least one item.
+///
+/// **Invariant**: a reservation holds at least one slot (INV-RES-01), and the
+/// loop only runs while items remain, so every pass writes something. A pass
+/// that wrote nothing would mean the loop could spin without sending.
+///
+/// Used in: `Ring::send_shared()` (`ring.rs`), `StackProducer::send()`
+/// (`stack_channel.rs`)
+macro_rules! debug_assert_reservation_progress {
+    ($written:expr) => {
+        debug_assert!(
+            $written > 0,
+            "INV-RES-01 violated: a batch send pass wrote nothing"
+        )
+    };
+}
+
+// =============================================================================
 // Re-exports for crate-internal use
 // =============================================================================
 
@@ -382,6 +403,7 @@ pub(crate) use debug_assert_bounded_count;
 pub(crate) use debug_assert_cached_head_bound;
 pub(crate) use debug_assert_cached_head_lags;
 pub(crate) use debug_assert_wake_flag_owned;
+pub(crate) use debug_assert_reservation_progress;
 #[allow(unused_imports)]
 pub(crate) use debug_assert_fifo_count;
 pub(crate) use assert_head_not_past_tail;

@@ -231,7 +231,16 @@ impl<'a, T, A: BufferAllocator> Reservation<'a, T, A> {
     /// Unwritten slots are not published.
     pub fn commit(self) -> usize {
         let n = self.filled;
-        self.commit_prefix(n);
+        self.commit_prefix(n, true);
+        n
+    }
+
+    /// Like [`commit`](Self::commit), but doesn't count a batch in the
+    /// metrics (it still counts the messages). Batch `send` commits once per
+    /// pass and counts the whole call as one batch (#50).
+    pub(crate) fn commit_uncounted(self) -> usize {
+        let n = self.filled;
+        self.commit_prefix(n, false);
         n
     }
 
@@ -258,7 +267,7 @@ impl<'a, T, A: BufferAllocator> Reservation<'a, T, A> {
                 available: self.filled,
             });
         }
-        self.commit_prefix(n);
+        self.commit_prefix(n, true);
         Ok(())
     }
 
@@ -269,13 +278,14 @@ impl<'a, T, A: BufferAllocator> Reservation<'a, T, A> {
     #[must_use]
     pub fn commit_up_to(self, n: usize) -> usize {
         let to_commit = n.min(self.filled);
-        self.commit_prefix(to_commit);
+        self.commit_prefix(to_commit, true);
         to_commit
     }
 
     /// Publishes `slice[..n]`, which must be written (`n <= filled`), and
-    /// drops the written items past it.
-    fn commit_prefix(self, n: usize) {
+    /// drops the written items past it. `count_batch`: count this commit as
+    /// a batch in the metrics.
+    fn commit_prefix(self, n: usize, count_batch: bool) {
         debug_assert!(n <= self.filled);
         let this = self;
         let filled = this.filled;
@@ -295,7 +305,7 @@ impl<'a, T, A: BufferAllocator> Reservation<'a, T, A> {
         // outlives `self`.
         let ring = unsafe { this.ring.as_ref() };
         // `slice[..n]` is initialized, so publishing it upholds INV-INIT-01.
-        ring.commit_internal(n);
+        ring.commit_internal(n, count_batch);
     }
 }
 
