@@ -13,14 +13,40 @@ fn main() {
 }
 
 #[cfg(feature = "stack-ring")]
-use ringmpsc_rs::{StackChannel, StackRing};
+use ringmpsc_rs::{Backoff, StackChannel, StackRing};
 #[cfg(feature = "stack-ring")]
-use std::thread;
+use std::thread::{self, JoinHandle};
 #[cfg(feature = "stack-ring")]
 use std::time::Instant;
 
 #[cfg(feature = "stack-ring")]
 const MSG_COUNT: u64 = 10_000_000;
+
+/// Receives until `expected` items have arrived or every producer has
+/// finished, backing off while nothing arrives. Then joins the producers,
+/// which re-raises a producer's panic instead of waiting forever for its
+/// items, and drains once more: `is_finished` doesn't order the producer's
+/// last commit, the join does. Returns the number received.
+#[cfg(feature = "stack-ring")]
+fn receive_all(expected: u64, producers: Vec<JoinHandle<()>>, mut drain: impl FnMut() -> usize) -> u64 {
+    let mut received = 0u64;
+    let mut backoff = Backoff::new();
+    while received < expected {
+        let n = drain();
+        received += n as u64;
+        if n > 0 {
+            backoff.reset();
+        } else if producers.iter().all(JoinHandle::is_finished) {
+            break;
+        } else {
+            backoff.snooze();
+        }
+    }
+    for producer in producers {
+        producer.join().expect("fatal: producer thread panicked");
+    }
+    received + drain() as u64
+}
 
 #[cfg(feature = "stack-ring")]
 fn main() {
@@ -41,22 +67,37 @@ fn example_spsc_basic() {
     // Create a stack-allocated ring with 1024 slots
     let ring: StackRing<u64, 1024> = StackRing::new();
 
-    // Producer: write 10 items using reserve/commit
-    unsafe {
-        for batch_start in (0..10).step_by(5) {
-            if let Some((ptr, len)) = ring.reserve(5) {
+    // Producer: write 10 items using reserve/commit, in batches of 5.
+    // reserve(n) may return fewer than n slots (at the end of the buffer), so
+    // loop until each batch is committed. A full ring returns None; with no
+    // consumer running here it would never drain, so treat that as fatal
+    // rather than retrying forever.
+    let mut produced = 0;
+    for batch_start in (0..10).step_by(5) {
+        let mut done = 0;
+        while done < 5 {
+            // Safety: single thread, so this is the ring's only producer
+            // (INV-SW-01). Every reserved slot is written before commit(len)
+            // (INV-INIT-01).
+            unsafe {
+                let (ptr, len) = ring
+                    .reserve(5 - done)
+                    .expect("fatal: ring full, and nothing here consumes from it");
                 for i in 0..len {
-                    ptr.add(i).write((batch_start + i) as u64 * 10);
+                    ptr.add(i).write((batch_start + done + i) as u64 * 10);
                 }
                 ring.commit(len);
+                done += len;
             }
         }
+        produced += done;
     }
 
-    println!("   Produced 10 items");
+    println!("   Produced {} items", produced);
 
     // Consumer: read all items
     let mut values = Vec::new();
+    // Safety: single thread, so this is the ring's only consumer (INV-SW-02).
     unsafe {
         ring.consume_batch(|v| values.push(*v));
     }
@@ -85,37 +126,38 @@ fn example_spsc_throughput() {
     // Producer thread
     let producer = thread::spawn(move || {
         let mut sent = 0u64;
+        let mut backoff = Backoff::new();
         while sent < MSG_COUNT {
+            // Never more than is left, so exactly MSG_COUNT items are sent.
+            let want = 1024.min((MSG_COUNT - sent) as usize);
+            // Safety: this thread is the ring's only producer (INV-SW-01).
+            // Every reserved slot is written before commit(len) (INV-INIT-01).
             unsafe {
-                if let Some((ptr, len)) = ring_ref.reserve(1024) {
+                if let Some((ptr, len)) = ring_ref.reserve(want) {
                     for i in 0..len {
                         ptr.add(i).write(sent + i as u64);
                     }
                     ring_ref.commit(len);
                     sent += len as u64;
+                    backoff.reset();
                 } else {
-                    std::hint::spin_loop();
+                    backoff.snooze();
                 }
             }
         }
     });
 
     // Consumer on main thread
-    let mut received = 0u64;
-    while received < MSG_COUNT {
-        let consumed = unsafe {
+    let received = receive_all(MSG_COUNT, vec![producer], || {
+        // Safety: this thread is the ring's only consumer (INV-SW-02).
+        unsafe {
             ring_ref.consume_batch(|_| {
                 // Just count, don't process
             })
-        };
-        received += consumed as u64;
-        if consumed == 0 {
-            std::hint::spin_loop();
         }
-    }
-
-    producer.join().expect("fatal: producer thread panicked");
+    });
     let elapsed = start.elapsed();
+    assert_eq!(received, MSG_COUNT, "fatal: producer stopped early");
 
     // Cleanup
     // Safety: ring_ptr came from Box::into_raw; the producer (INV-SW-01) is
@@ -191,16 +233,24 @@ fn example_mpsc_throughput() {
             thread::spawn(move || {
                 let base = id as u64 * msg_per_producer;
                 let mut sent = 0u64;
+                let mut backoff = Backoff::new();
                 while sent < msg_per_producer {
+                    // Never more than is left, so each producer sends exactly
+                    // msg_per_producer items.
+                    let want = 512.min((msg_per_producer - sent) as usize);
+                    // Safety: `producer` is its ring's only producer
+                    // (INV-CH-01), owned by this thread. Every reserved slot is
+                    // written before commit(len) (INV-INIT-01).
                     unsafe {
-                        if let Some((ptr, len)) = producer.reserve(512) {
+                        if let Some((ptr, len)) = producer.reserve(want) {
                             for i in 0..len {
                                 ptr.add(i).write(base + sent + i as u64);
                             }
                             producer.commit(len);
                             sent += len as u64;
+                            backoff.reset();
                         } else {
-                            std::hint::spin_loop();
+                            backoff.snooze();
                         }
                     }
                 }
@@ -209,21 +259,10 @@ fn example_mpsc_throughput() {
         .collect();
 
     // Consumer on main thread
-    let mut received = 0u64;
     let mut consumer = channel_ref.consumer().expect("fatal: consumer already taken");
-    while received < MSG_COUNT {
-        let consumed = consumer.consume_all(|_| {});
-        received += consumed as u64;
-        if consumed == 0 {
-            std::hint::spin_loop();
-        }
-    }
-
-    for h in handles {
-        h.join().expect("fatal: producer thread panicked");
-    }
-
+    let received = receive_all(MSG_COUNT, handles, || consumer.consume_all(|_| {}));
     let elapsed = start.elapsed();
+    assert_eq!(received, MSG_COUNT, "fatal: a producer stopped early");
 
     // Cleanup. The consumer's Drop writes to the channel (it releases the
     // INV-CH-02 consumer flag), so it must run before the free.
