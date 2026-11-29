@@ -72,7 +72,8 @@ lost-wakeup race. Pure interval polling adds latency.
 │                                                                 │
 │   Event-Driven Path (fast)                                      │
 │   ┌─────────────────────────────────────────────────────────┐   │
-│   │ Sender: data_notify.notify_one()                        │   │
+│   │ Sender: if receiver may be parked (wake flag, #49):     │   │
+│   │           data_notify.notify_one()                      │   │
 │   │           │                                             │   │
 │   │           ▼                                             │   │
 │   │ Receiver: data_notify.notified()                        │   │
@@ -81,7 +82,7 @@ lost-wakeup race. Pure interval polling adds latency.
 │                                                                 │
 │   + Register-Then-Recheck (closes race window)                  │
 │   ┌─────────────────────────────────────────────────────────┐   │
-│   │ 1. Drain ring → empty                                   │   │
+│   │ 1. Drain ring → empty; set wake flag + SeqCst fence     │   │
 │   │ 2. Register waker: notified().poll(cx) → Pending         │   │
 │   │ 3. Re-drain ring (catches items pushed in 1→2 gap)       │   │
 │   │    └─ If items found → return Ready (no lost wakeup)     │   │
@@ -260,7 +261,7 @@ let stream = rx.take_until(token.cancelled());
 ├─────────────┤                    ├─────────────┤
 │             │  data_notify       │             │
 │  send() ────┼───────────────────▶│ poll_next() │
-│             │  .notify_one()     │ wakes       │
+│             │  .notify_one() ¹   │ wakes       │
 │             │                    │             │
 │             │  backpressure_     │             │
 │  awaits ◀───┼─────────────────── │ drain()     │
@@ -268,7 +269,7 @@ let stream = rx.take_until(token.cancelled());
 └─────────────┘                    └─────────────┘
 ```
 
-- **data_notify**: Sender → Receiver (item available)
+- **data_notify**: Sender → Receiver (item available). ¹ Not on every send: only if the receiver's wake flag shows it may be parked, or the send's section ended after a close (INV-SINK-03, #49).
 - **backpressure_notify**: Receiver → Sender (space available)
 
 **Shared Ownership via Arc**:

@@ -54,6 +54,8 @@ pub fn channel_with_stream_config<T: Send + 'static>(
     // buffers alive. If the channel is already gone there is nothing to
     // close.
     let close_target = Arc::downgrade(&channel);
+    // The receiver owns the only writer of its wake flag (INV-CH-06).
+    let (receiver_wake, wake_consumer) = ringmpsc_rs::wake_flag();
     let shutdown_state = Arc::new(ShutdownState::new(
         config.max_producers,
         Box::new(move || {
@@ -63,6 +65,7 @@ pub fn channel_with_stream_config<T: Send + 'static>(
         }),
         Arc::clone(&data_notify),
         Arc::clone(&backpressure_notify),
+        receiver_wake,
     ));
 
     // A fresh channel has no consumer yet, so this cannot fail.
@@ -72,6 +75,7 @@ pub fn channel_with_stream_config<T: Send + 'static>(
         Arc::clone(&data_notify),
         Arc::clone(&backpressure_notify),
         Arc::clone(&shutdown_state),
+        wake_consumer,
         stream_config,
     );
 

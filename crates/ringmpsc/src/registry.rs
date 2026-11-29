@@ -46,10 +46,15 @@ pub trait AtomicWord {
     fn cas_relaxed_acquire(&self, current: usize, new: usize) -> Result<usize, usize>;
     /// `fetch_and` with Release.
     fn fetch_and_release(&self, v: usize) -> usize;
+    /// `store` with Relaxed.
+    fn store_relaxed(&self, v: usize);
+    /// A `SeqCst` fence from the same library as the word (std or loom), so
+    /// loom sees it.
+    fn fence_seqcst();
 }
 
 macro_rules! impl_atomic_word {
-    ($t:ty) => {
+    ($t:ty, $fence:path) => {
         impl AtomicWord for $t {
             #[inline]
             fn load_acquire(&self) -> usize {
@@ -85,13 +90,21 @@ macro_rules! impl_atomic_word {
             fn fetch_and_release(&self, v: usize) -> usize {
                 self.fetch_and(v, std::sync::atomic::Ordering::Release)
             }
+            #[inline]
+            fn store_relaxed(&self, v: usize) {
+                self.store(v, std::sync::atomic::Ordering::Relaxed);
+            }
+            #[inline]
+            fn fence_seqcst() {
+                $fence(std::sync::atomic::Ordering::SeqCst);
+            }
         }
     };
 }
 
-impl_atomic_word!(std::sync::atomic::AtomicUsize);
+impl_atomic_word!(std::sync::atomic::AtomicUsize, std::sync::atomic::fence);
 #[cfg(feature = "loom")]
-impl_atomic_word!(loom::sync::atomic::AtomicUsize);
+impl_atomic_word!(loom::sync::atomic::AtomicUsize, loom::sync::atomic::fence);
 
 /// Producer count plus closed flag, as one atomic word (INV-CH-04).
 ///

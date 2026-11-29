@@ -123,17 +123,24 @@ macro_rules! debug_assert_item_preserved {
 // INV-SINK-03: Data Arrival Notification
 // =============================================================================
 
-/// Assert that data arrival was notified after successful send.
+/// Marks where a successful send notifies a receiver that may be parked.
 ///
-/// **Invariant**: `successful_send → data_notify.notify_one()`
+/// **Invariant**: `successful_send ∧ (receiver_may_wait ∨ closed_meanwhile)
+/// → data_notify.notify_one()`
 ///
-/// Used in: `RingSender::try_send()`, `RingSender::send()`, Sink impl
+/// This is a structural/documentation marker, like
+/// `debug_assert_timer_pending_reached!`: `end_send` notifies in the branch
+/// it guards, so a runtime check could only restate that branch. What a
+/// skipped notify would break, a parked receiver never waking, is covered by
+/// `test_no_lost_wakeup_without_timer` and
+/// `send_ending_after_shutdown_wakes_the_receiver`.
+///
+/// Used in: `end_send()` (`sender.rs`), which every successful send goes
+/// through
+#[allow(unused_macros)]
 macro_rules! debug_assert_data_notified {
-    ($send_success:expr, $notified:expr) => {
-        debug_assert!(
-            !$send_success || $notified,
-            "INV-SINK-03 violated: send succeeded but data_notify was not called"
-        )
+    () => {
+        // Structural marker: placed right after the notify in `end_send`.
     };
 }
 

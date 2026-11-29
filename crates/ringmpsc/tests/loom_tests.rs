@@ -496,3 +496,55 @@ fn loom_gate_section_before_close_is_drained() {
         assert!(gates.begin(0).is_none(), "closed gates refuse sections");
     });
 }
+
+/// INV-CH-06: a producer that commits and checks the wake flag, racing a
+/// consumer that sets the flag and rechecks before parking. Either the
+/// recheck sees the commit or the producer wakes the consumer. Runs the real
+/// `WakeFlagImpl`; the commit is a Release store, like `Ring`'s tail.
+#[test]
+fn loom_wake_flag_no_lost_wakeup() {
+    loom::model(|| {
+        let flag = Arc::new(ringmpsc_rs::WakeFlagImpl::from_word(AtomicUsize::new(0)));
+        let tail = Arc::new(AtomicU64::new(0));
+
+        let (f, t) = (Arc::clone(&flag), Arc::clone(&tail));
+        let producer = thread::spawn(move || {
+            t.store(1, Ordering::Release);
+            f.producer_should_wake()
+        });
+
+        let mut consumer = ringmpsc_rs::WakeConsumerImpl::new();
+        consumer.consumer_will_park(&flag);
+        let recheck_saw = tail.load(Ordering::Acquire) == 1;
+
+        let woke = producer.join().expect("producer thread");
+        assert!(recheck_saw || woke, "lost wake-up: recheck missed the commit and the producer didn't wake");
+    });
+}
+
+/// INV-CH-06 across a clear: the consumer parks, runs again (clearing the
+/// flag), and parks a second time, while one commit races all of it. A
+/// producer that reads the clear must be caught by the second recheck.
+#[test]
+fn loom_wake_flag_no_lost_wakeup_after_clear() {
+    loom::model(|| {
+        let flag = Arc::new(ringmpsc_rs::WakeFlagImpl::from_word(AtomicUsize::new(0)));
+        let tail = Arc::new(AtomicU64::new(0));
+
+        let (f, t) = (Arc::clone(&flag), Arc::clone(&tail));
+        let producer = thread::spawn(move || {
+            t.store(1, Ordering::Release);
+            f.producer_should_wake()
+        });
+
+        let mut consumer = ringmpsc_rs::WakeConsumerImpl::new();
+        consumer.consumer_will_park(&flag);
+        let first = tail.load(Ordering::Acquire) == 1;
+        consumer.consumer_is_awake(&flag);
+        consumer.consumer_will_park(&flag);
+        let second = tail.load(Ordering::Acquire) == 1;
+
+        let woke = producer.join().expect("producer thread");
+        assert!(first || second || woke, "lost wake-up after the consumer cleared the flag");
+    });
+}

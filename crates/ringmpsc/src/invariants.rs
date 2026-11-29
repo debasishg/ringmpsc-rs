@@ -351,12 +351,37 @@ macro_rules! debug_assert_slot_in_bounds {
 }
 
 // =============================================================================
+// INV-CH-06: Wake Flag (no lost consumer wake-up)
+// =============================================================================
+
+/// Assert that the wake flag still holds the value its consumer last stored.
+///
+/// **Invariant**: the consumer is the flag's only writer (INV-CH-06), so the
+/// word always equals the consumer's own record of it. A mismatch means
+/// something else wrote the flag, and a producer could then skip a needed
+/// wake-up.
+///
+/// Used in: `WakeConsumerImpl::consumer_will_park()` and `consumer_is_awake()`
+/// (`wake.rs`)
+macro_rules! debug_assert_wake_flag_owned {
+    ($actual:expr, $expected:expr) => {
+        debug_assert!(
+            $actual == $expected,
+            "INV-CH-06 violated: wake flag holds {} but its consumer last stored {}",
+            $actual,
+            $expected
+        )
+    };
+}
+
+// =============================================================================
 // Re-exports for crate-internal use
 // =============================================================================
 
 pub(crate) use debug_assert_bounded_count;
 pub(crate) use debug_assert_cached_head_bound;
 pub(crate) use debug_assert_cached_head_lags;
+pub(crate) use debug_assert_wake_flag_owned;
 #[allow(unused_imports)]
 pub(crate) use debug_assert_fifo_count;
 pub(crate) use assert_head_not_past_tail;

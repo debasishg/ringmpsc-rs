@@ -6,7 +6,7 @@ use crate::invariants::{
     debug_assert_recheck_after_register, debug_assert_shutdown_drained,
 };
 use crate::shutdown::{ShutdownHandle, ShutdownSignal, ShutdownState};
-use ringmpsc_rs::Consumer;
+use ringmpsc_rs::{Consumer, WakeConsumer};
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -40,6 +40,8 @@ pin_project! {
         data_notify: Arc<Notify>,
         backpressure_notify: Arc<Notify>,
         shutdown_state: Arc<ShutdownState>,
+        // The only writer of the wake flag senders check (INV-CH-06).
+        wake: WakeConsumer,
         shutdown_rx: Option<oneshot::Receiver<()>>,
         shutdown_handle: Option<ShutdownHandle>,
         config: StreamConfig,
@@ -71,8 +73,9 @@ pin_project! {
 /// wait made of a local `Notified` registers nothing once `poll_next`
 /// returns `Pending`: the receiver would only wake on its poll tick. This
 /// future owns its `Arc<Notify>`, so the receiver stores it and a sender's
-/// `notify_one()` (after a send, or after ending a section past a close) or
-/// a close's notify wakes the task.
+/// `notify_one()` or a close's notify wakes the task. A sender notifies after
+/// a send only if the wake flag shows the receiver may be parked
+/// (INV-SINK-03), and always after ending a section past a close.
 type NotifyWait = Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
 
 /// A new wait on `notify`, created unpolled.
@@ -88,6 +91,7 @@ impl<T: Send + 'static> RingReceiver<T> {
         data_notify: Arc<Notify>,
         backpressure_notify: Arc<Notify>,
         shutdown_state: Arc<ShutdownState>,
+        wake: WakeConsumer,
         config: StreamConfig,
     ) -> Self {
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -102,6 +106,7 @@ impl<T: Send + 'static> RingReceiver<T> {
             data_notify,
             backpressure_notify,
             shutdown_state,
+            wake,
             shutdown_rx: Some(shutdown_rx),
             shutdown_handle: Some(shutdown_handle),
             config: config.clone(),
@@ -177,6 +182,8 @@ impl<T: Send + 'static> Stream for RingReceiver<T> {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut this = self.project();
+        // Running now: senders needn't wake this task until it parks again.
+        this.wake.consumer_is_awake();
 
         // If we have buffered items, yield one
         if let Some(item) = this.buffer.pop_front() {
@@ -234,6 +241,11 @@ impl<T: Send + 'static> Stream for RingReceiver<T> {
             return Poll::Ready(Some(item));
         }
 
+        // About to park: senders notify from here on. Before the register and
+        // the recheck below, so a send either is seen by the recheck or sees
+        // this flag and notifies (#49, INV-STREAM-05).
+        this.wake.consumer_will_park();
+
         // Register for data notification, in a wait kept across polls so a
         // later `notify_one()` reaches this task (not just the poll tick).
         let wait = this
@@ -273,6 +285,9 @@ impl<T: Send + 'static> Stream for RingReceiver<T> {
                     // INV-STREAM-05: Verify recheck caught items
                     debug_assert_recheck_after_register!(recheck_count);
                     if let Some(item) = this.buffer.pop_front() {
+                        // Not parking after all: clear the flag, so senders
+                        // don't notify while the caller handles this batch.
+                        this.wake.consumer_is_awake();
                         return Poll::Ready(Some(item));
                     }
                 }
@@ -303,6 +318,8 @@ impl<T: Send + 'static> Stream for RingReceiver<T> {
                             // INV-STREAM-03: Verify backpressure signaled
                             debug_assert_backpressure_signaled!(count, true);
                             if let Some(item) = this.buffer.pop_front() {
+                                // Not parking after all (see the recheck).
+                                this.wake.consumer_is_awake();
                                 return Poll::Ready(Some(item));
                             }
                         }
@@ -341,7 +358,8 @@ impl<T: Send + 'static> Stream for RingReceiver<T> {
 /// has ended, and its Acquire makes their commits visible, so the drain
 /// after it sees every item a send reported as `Ok`. Until then this waits
 /// on `data_notify`, which a sender ending a section after the close
-/// signals, in a wait stored across polls; each new wait is followed by one
+/// always signals (whatever the wake flag says, INV-SINK-03), in a wait
+/// stored across polls; each new wait is followed by one
 /// more check, so a section that ends before the wait registers isn't missed.
 /// The poll timer is a fallback, for a section ended by a panicking sender.
 #[allow(clippy::too_many_arguments)]

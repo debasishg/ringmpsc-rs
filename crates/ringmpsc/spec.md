@@ -273,6 +273,16 @@ For code that sends through producers and reports success to its callers: every 
 
 **Enforced by**: `src/gate.rs`. One word per producer id, each on its own cache line, so a send touches only its own producer's line. `begin` is `compare_exchange(0, IN_SECTION)` (Relaxed on success, which reads only the initial 0 or the producer's own earlier end; Acquire on failure, pairing with `close`), the section's end is `fetch_and(!IN_SECTION)` (Release), and `close` is `fetch_or(CLOSED)` (Release) on every gate. These are read-modify-writes on one word per gate, so for each gate the open and the close are ordered: an open after the close fails, and an open before it shows `IN_SECTION` until its end. The consumer's final drain waits for `is_quiet()` (every gate exactly `CLOSED`, Acquire), which reads from a release sequence headed by each section's end, so it sees every commit. Sections are one non-blocking reserve and commit, never a wait for space.
 
+### INV-CH-06: Wake Flag (no lost consumer wake-up)
+For a consumer that parks when its rings are empty and producers that wake it only when it may be parked: after a commit, either the consumer's last recheck before parking sees the item, or the producer sees that the consumer may be parked and wakes it.
+
+```
+producer: commit (Release);  fence(SeqCst);  if flag == 1 { wake }
+consumer: flag = 1;          fence(SeqCst);  recheck rings;  park
+```
+
+**Enforced by**: `src/wake.rs`. `wake_flag()` returns the shared `WakeFlag` for producers and one `WakeConsumer`, the only writer: not `Clone`, with `&mut self` methods. The flag is one word on its own cache line: 1 (`consumer_will_park`) before the consumer registers its waker and rechecks, 0 (`consumer_is_awake`) whenever it runs, each only on a change. The consumer remembers what it last stored, so it never loads the word to decide. Producers only load it (`producer_should_wake`), so it stays shared in their caches and they don't contend. The two `SeqCst` fences fall in one total order: if the producer's is first, the recheck sees the commit; if the consumer's is first, the producer's load sees the flag set, or a later clear, after which the consumer sets it again before it next parks. The flag must be set before the recheck, never after.
+
 ---
 
 ## Verification
@@ -300,6 +310,7 @@ For code that sends through producers and reports success to its callers: every 
 | INV-CH-01 | Config validation | `config.rs` assertions |
 | INV-CH-02 | Structural (single consumer API) | N/A (structural) |
 | INV-CH-03 | [tests/integration_tests.rs](tests/integration_tests.rs), [tests/miri_stack_overlap_test.rs](tests/miri_stack_overlap_test.rs) (concurrent, under Miri) | `invariants.rs` → `channel.rs`, `stack_channel.rs` |
+| INV-CH-06 | [tests/loom_tests.rs](tests/loom_tests.rs) (`loom_wake_flag_no_lost_wakeup`, `loom_wake_flag_no_lost_wakeup_after_clear`, on the real `WakeFlagImpl`); `ringmpsc-stream` `test_no_lost_wakeup_without_timer` | `invariants.rs` → `wake.rs` (`debug_assert_wake_flag_owned!`: the word still holds what the consumer last stored, so nothing else wrote it) |
 | INV-CH-05 | [tests/loom_tests.rs](tests/loom_tests.rs) (`loom_gate_section_before_close_is_drained`, on the real gates), `gate.rs` unit tests | `invariants.rs` → `gate.rs` |
 | INV-CH-04 | [tests/loom_tests.rs](tests/loom_tests.rs) (`loom_register_vs_close`, `loom_register_never_exceeds_max`, on the real `Registry`), [tests/close_register_tests.rs](tests/close_register_tests.rs) | `invariants.rs` → `registry.rs` |
 | INV-MEM-04 | `unsafe trait` contract, [tla/RingSPSC.qnt](tla/RingSPSC.qnt) (`allocatorCapacityCorrect`) | N/A (proof obligation on implementor) |
