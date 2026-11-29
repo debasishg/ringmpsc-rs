@@ -130,6 +130,11 @@ module RingSPSC {
     /// fast-path space check (`producerHasSpace`) safe.
     /// Matches `caches_lag` in verus/ringmpsc-verified/src/protocol.rs.
     val cachesLag: bool = cached_head <= hd and cached_tail <= tl
+
+    /// INV-SEQ-04 (bound): the producer never runs more than CAPACITY past
+    /// its cached view of head. With `cachesLag` this is the `hstale`/`hlag`
+    /// pair the Lean theorem `free_space_stale_conservative` assumes.
+    val cacheBound: bool = tl - cached_head <= CAPACITY
     
     /// INV-MEM-04: Allocator Safety Contract (requirement 1)
     /// allocate(capacity) returns a buffer of exactly CAPACITY elements.
@@ -176,6 +181,7 @@ module RingSPSC {
         boundedCount 
         and happensBefore 
         and cachesLag
+        and cacheBound
         and allocatorCapacityCorrect
         and alignmentGuarantee
         and zeroOverheadDefault

@@ -83,6 +83,18 @@ Using u64 sequences instead of wrapped indices prevents ABA problem. At 10 billi
 
 **Critical for**: Lock-free correctness without epoch-based reclamation
 
+### INV-SEQ-04: Producer Cache Bound
+```
+cached_head ≤ head    and    0 ≤ (tail - cached_head) ≤ capacity
+```
+The producer's cached copy of `head` lags the real `head`, but `tail` never runs more than `capacity` past it. The lag holds because the cache is only ever set to a value loaded from `head`, which only moves forward (INV-SEQ-02). The bound holds because the producer only reserves within `free_space(tail, cached_head)`, so it never commits past `cached_head + capacity`; and each refresh sets `cached_head` to the real `head`, where INV-SEQ-01 gives the same bound.
+
+These are the `hlag` and `hstale` premises of the Lean theorem `free_space_stale_conservative`, which shows that a stale `cached_head` never reports more free space than the real `head`.
+
+**Verified by**:
+- Quint: `cachesLag` (the lag) and `cacheBound` (the bound), both part of `safetyInvariant` in `tla/RingSPSC.qnt`. Verus's `caches_lag` covers the lag only.
+- `debug_assert_cached_head_lags!` and `debug_assert_cached_head_bound!` in the `reserve` fast path of `Ring` and `StackRing`. They are `debug_assert!`s, so a plain `--release` build compiles them out. CI's `test ringmpsc with debug assertions` step runs the ringmpsc tests optimized but with `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true`, so they are checked on every push; Miri runs them too.
+
 ## 3. Memory Initialization Invariants
 
 ### INV-INIT-01: Initialized Range
@@ -273,6 +285,7 @@ For code that sends through producers and reports success to its callers: every 
 | INV-SEQ-01 | [tests/integration_tests.rs](tests/integration_tests.rs) | `invariants.rs` → `ring.rs`, `stack_ring.rs` |
 | INV-SEQ-02 | [tests/integration_tests.rs](tests/integration_tests.rs) | `invariants.rs` → `ring.rs`, `stack_ring.rs` |
 | INV-SEQ-03 | [tests/integration_tests.rs](tests/integration_tests.rs) | `invariants.rs` → `ring.rs`, `stack_ring.rs` |
+| INV-SEQ-04 | Lean `free_space_stale_conservative` (premises `hlag` and `hstale`, assumed there); Quint `cachesLag` and `cacheBound`; dynamically in debug builds, under Miri, and in CI's optimized `test ringmpsc with debug assertions` step | `invariants.rs` → `ring.rs`, `stack_ring.rs` (`reserve` fast path) |
 | INV-INIT-01 | [tests/miri_tests.rs](tests/miri_tests.rs) (UB detection) | `invariants.rs` → `ring.rs`, `stack_ring.rs` |
 | INV-INIT-02 | [tests/miri_tests.rs](tests/miri_tests.rs) (UB detection) | N/A (reservation API prevents) |
 | INV-INIT-03 | Structural (borrow checker) | N/A (structural) |

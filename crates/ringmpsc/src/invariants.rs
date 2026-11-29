@@ -28,12 +28,59 @@ macro_rules! debug_assert_bounded_count {
     };
 }
 
+// =============================================================================
+// INV-SEQ-04: Producer Cache Bound
+// =============================================================================
+
+/// Assert that `tail` is at most `capacity` past the producer's cached head.
+///
+/// **Invariant**: `0 ≤ (tail - cached_head) ≤ capacity`. The producer only
+/// reserves within `free_space(tail, cached_head)`, so `tail` never runs more
+/// than `capacity` past its cached view of `head`. This is the `hstale`
+/// premise of the Lean theorem `free_space_stale_conservative`.
+///
+/// Used in: the `reserve` fast path of `Ring` and `StackRing`
+macro_rules! debug_assert_cached_head_bound {
+    ($tail:expr, $cached_head:expr, $capacity:expr) => {
+        debug_assert!(
+            $tail.wrapping_sub($cached_head) <= $capacity as u64,
+            "INV-SEQ-04 violated: tail {} is more than capacity {} past cached_head {}",
+            $tail,
+            $capacity,
+            $cached_head
+        )
+    };
+}
+
+/// Assert that the producer's cached head lags the real head.
+///
+/// **Invariant**: `cached_head ≤ head` (INV-SEQ-04). The cache is only ever
+/// set to a value loaded from `head`, and `head` only moves forward
+/// (INV-SEQ-02), so a stale copy is a lower bound. This is the `hlag`
+/// premise of the Lean theorem `free_space_stale_conservative`.
+///
+/// `$head` is only evaluated in debug builds, so passing a load of the
+/// consumer's `head` costs nothing in release. A `Relaxed` load is enough:
+/// read-read coherence means it sees a value no older than the one the
+/// cache was refreshed from.
+///
+/// Used in: the `reserve` fast path of `Ring` and `StackRing`
+macro_rules! debug_assert_cached_head_lags {
+    ($cached_head:expr, $head:expr) => {
+        debug_assert!(
+            $cached_head <= $head,
+            "INV-SEQ-04 violated: cached_head {} is ahead of head",
+            $cached_head
+        )
+    };
+}
+
 /// Assert that advancing head by `n` does not move it past tail.
 ///
 /// **Invariant**: `n ≤ tail - head`, so `head ≤ tail` after the advance
 ///
-/// This check enforces INV-ORD-03 (HappensBefore: `head ≤ tail`) which is also
-/// implied by INV-SEQ-01 (BoundedCount: `0 ≤ (tail - head) ≤ capacity`).
+/// This check enforces INV-ORD-03 (`HappensBefore`: `head ≤ tail`) which is also
+/// implied by INV-SEQ-01 (`BoundedCount`: `0 ≤ (tail - head) ≤ capacity`).
 ///
 /// Unlike the other macros here, this is a real `assert!` that stays on in
 /// release builds. A head past tail is not just a broken invariant: the next
@@ -308,6 +355,8 @@ macro_rules! debug_assert_slot_in_bounds {
 // =============================================================================
 
 pub(crate) use debug_assert_bounded_count;
+pub(crate) use debug_assert_cached_head_bound;
+pub(crate) use debug_assert_cached_head_lags;
 #[allow(unused_imports)]
 pub(crate) use debug_assert_fifo_count;
 pub(crate) use assert_head_not_past_tail;
