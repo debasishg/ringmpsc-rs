@@ -2,11 +2,40 @@
 
 #![cfg(feature = "stack-ring")]
 
-use ringmpsc_rs::{StackChannel, StackChannelError};
+use ringmpsc_rs::{Backoff, StackChannel, StackChannelError};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::thread;
+use std::thread::{self, JoinHandle};
+
+/// Receives until `expected` items have arrived or every producer has
+/// finished, backing off while nothing arrives (#41). Then joins the
+/// producers, which re-raises a producer's panic instead of waiting forever
+/// for its items, and drains once more: `is_finished` doesn't order the
+/// producer's last commit, the join does. Returns the number received.
+fn receive_all(
+    expected: usize,
+    producers: Vec<JoinHandle<()>>,
+    mut drain: impl FnMut() -> usize,
+) -> usize {
+    let mut received = 0;
+    let mut backoff = Backoff::new();
+    while received < expected {
+        let n = drain();
+        received += n;
+        if n > 0 {
+            backoff.reset();
+        } else if producers.iter().all(JoinHandle::is_finished) {
+            break;
+        } else {
+            backoff.snooze();
+        }
+    }
+    for producer in producers {
+        producer.join().expect("producer thread panicked");
+    }
+    received + drain()
+}
 
 /// Test that each producer maintains FIFO ordering in its own stream.
 #[test]
@@ -29,9 +58,10 @@ fn test_stack_channel_per_producer_fifo() {
             let producer = channel.register().expect("register producer");
             thread::spawn(move || {
                 for seq in 0..ITEMS_PER_PRODUCER {
-                    // Retry with backpressure handling
+                    // Ring full: back off and retry (CLAUDE.md: never spin).
+                    let mut backoff = Backoff::new();
                     while !producer.push((producer_id, seq)) {
-                        std::hint::spin_loop();
+                        backoff.snooze();
                     }
                 }
             })
@@ -40,12 +70,11 @@ fn test_stack_channel_per_producer_fifo() {
 
     // Track last seen sequence per producer
     let mut last_seq: HashMap<usize, usize> = HashMap::new();
-    let mut total_received = 0;
 
     // Consume until we have all items
-    while total_received < NUM_PRODUCERS * ITEMS_PER_PRODUCER {
+    let total_received = receive_all(NUM_PRODUCERS * ITEMS_PER_PRODUCER, handles, || {
         let mut consumer = channel.consumer().expect("no other consumer exists");
-        let consumed = consumer.consume_all(|(producer_id, seq)| {
+        consumer.consume_all(|(producer_id, seq)| {
             // Verify FIFO order per producer
             if let Some(&prev) = last_seq.get(producer_id) {
                 assert_eq!(
@@ -60,17 +89,9 @@ fn test_stack_channel_per_producer_fifo() {
                 assert_eq!(*seq, 0, "Producer {} should start at 0", producer_id);
             }
             last_seq.insert(*producer_id, *seq);
-        });
-        total_received += consumed;
-
-        if consumed == 0 {
-            std::hint::spin_loop();
-        }
-    }
-
-    for h in handles {
-        h.join().expect("producer thread panicked");
-    }
+        })
+    });
+    assert_eq!(total_received, NUM_PRODUCERS * ITEMS_PER_PRODUCER);
 
     // Verify all producers sent complete sequences
     for producer_id in 0..NUM_PRODUCERS {
@@ -84,7 +105,7 @@ fn test_stack_channel_per_producer_fifo() {
 
     // Cleanup
     // Safety: channel_ptr came from Box::into_raw. Every producer thread is
-    // joined, and the consumer (INV-CH-02) was dropped inside the receive loop,
+    // joined, and the consumer (INV-CH-02) was dropped inside each drain,
     // so nothing borrows the channel and `channel` is not used again.
     unsafe { drop(Box::from_raw(channel_ptr)) };
 }
@@ -116,8 +137,9 @@ fn test_stack_channel_stress() {
             thread::spawn(move || {
                 for j in 0..ITEMS_PER_PRODUCER {
                     let value = (i * ITEMS_PER_PRODUCER + j) as u64;
+                    let mut backoff = Backoff::new();
                     while !producer.push(value) {
-                        std::hint::spin_loop();
+                        backoff.snooze();
                     }
                     sent_count.fetch_add(1, Ordering::Relaxed);
                 }
@@ -127,22 +149,11 @@ fn test_stack_channel_stress() {
 
     // Consumer
     let mut received_sum = 0u64;
-    let mut received_count = 0usize;
-
-    while received_count < TOTAL_ITEMS {
-        let consumed = channel.consumer().expect("no other consumer exists").consume_all(|v| {
+    let received_count = receive_all(TOTAL_ITEMS, handles, || {
+        channel.consumer().expect("no other consumer exists").consume_all(|v| {
             received_sum += v;
-        });
-        received_count += consumed;
-
-        if consumed == 0 {
-            std::hint::spin_loop();
-        }
-    }
-
-    for h in handles {
-        h.join().expect("producer thread panicked");
-    }
+        })
+    });
 
     // Verify: sum of 0..TOTAL_ITEMS = TOTAL_ITEMS * (TOTAL_ITEMS - 1) / 2
     let expected_sum: u64 = (0..TOTAL_ITEMS as u64).sum();
@@ -151,7 +162,7 @@ fn test_stack_channel_stress() {
 
     // Cleanup
     // Safety: channel_ptr came from Box::into_raw. Every producer thread is
-    // joined, and the consumer (INV-CH-02) was dropped inside the receive loop,
+    // joined, and the consumer (INV-CH-02) was dropped inside each drain,
     // so nothing borrows the channel and `channel` is not used again.
     unsafe { drop(Box::from_raw(channel_ptr)) };
 }
@@ -175,8 +186,9 @@ fn test_stack_channel_owned_strings() {
             thread::spawn(move || {
                 for j in 0..100 {
                     let msg = format!("producer_{}_msg_{}", i, j);
+                    let mut backoff = Backoff::new();
                     while !producer.push(msg.clone()) {
-                        std::hint::spin_loop();
+                        backoff.snooze();
                     }
                 }
             })
@@ -184,23 +196,13 @@ fn test_stack_channel_owned_strings() {
         .collect();
 
     let mut owned_messages: Vec<String> = Vec::new();
-    let mut count = 0;
-
-    while count < 400 {
-        let consumed = channel.consumer().expect("no other consumer exists").consume_all_owned(|s| {
+    let count = receive_all(400, handles, || {
+        channel.consumer().expect("no other consumer exists").consume_all_owned(|s| {
             owned_messages.push(s);
-        });
-        count += consumed;
+        })
+    });
 
-        if consumed == 0 {
-            std::hint::spin_loop();
-        }
-    }
-
-    for h in handles {
-        h.join().expect("producer thread panicked");
-    }
-
+    assert_eq!(count, 400);
     assert_eq!(owned_messages.len(), 400);
 
     // Verify format
@@ -211,7 +213,7 @@ fn test_stack_channel_owned_strings() {
 
     // Cleanup
     // Safety: channel_ptr came from Box::into_raw. Every producer thread is
-    // joined, and the consumer (INV-CH-02) was dropped inside the receive loop,
+    // joined, and the consumer (INV-CH-02) was dropped inside each drain,
     // so nothing borrows the channel and `channel` is not used again.
     unsafe { drop(Box::from_raw(channel_ptr)) };
 }
@@ -240,7 +242,7 @@ fn test_stack_channel_registration_limit() {
 fn test_stack_channel_close() {
     let channel: StackChannel<u64, 64, 4> = StackChannel::new();
 
-    let producer = channel.register().unwrap();
+    let producer = channel.register().expect("register producer");
     producer.push(100);
     producer.push(200);
 
@@ -257,7 +259,7 @@ fn test_stack_channel_close() {
 
     // But we can still drain existing items
     let mut values = Vec::new();
-    channel.consumer().unwrap().consume_all(|v| values.push(*v));
+    channel.consumer().expect("no other consumer exists").consume_all(|v| values.push(*v));
     assert_eq!(values, vec![100, 200]);
 }
 
@@ -265,9 +267,12 @@ fn test_stack_channel_close() {
 #[test]
 fn test_stack_channel_batch_reserve_commit() {
     let channel: StackChannel<u64, 128, 2> = StackChannel::new();
-    let producer = channel.register().unwrap();
+    let producer = channel.register().expect("register producer");
 
     // Reserve and write a batch
+    // Safety: single thread, and `producer` is the only producer of its ring
+    // (INV-CH-01). Every reserved slot is written before commit(len), so
+    // commit publishes only initialized slots (INV-INIT-01).
     unsafe {
         if let Some((ptr, len)) = producer.reserve(50) {
             assert!(len > 0 && len <= 50);
@@ -279,7 +284,7 @@ fn test_stack_channel_batch_reserve_commit() {
     }
 
     let mut values = Vec::new();
-    channel.consumer().unwrap().consume_all(|v| values.push(*v));
+    channel.consumer().expect("no other consumer exists").consume_all(|v| values.push(*v));
 
     // Verify sequential values
     for (i, v) in values.iter().enumerate() {
@@ -292,8 +297,8 @@ fn test_stack_channel_batch_reserve_commit() {
 fn test_stack_channel_consume_up_to_limit() {
     let channel: StackChannel<u64, 128, 2> = StackChannel::new();
 
-    let p1 = channel.register().unwrap();
-    let p2 = channel.register().unwrap();
+    let p1 = channel.register().expect("register producer");
+    let p2 = channel.register().expect("register producer");
 
     // p1 sends 10 items, p2 sends 10 items
     for i in 0..10 {
@@ -303,17 +308,17 @@ fn test_stack_channel_consume_up_to_limit() {
 
     // Consume at most 5
     let mut batch1 = Vec::new();
-    let consumed1 = channel.consumer().unwrap().consume_all_up_to(5, |v| batch1.push(*v));
+    let consumed1 = channel.consumer().expect("no other consumer exists").consume_all_up_to(5, |v| batch1.push(*v));
     assert_eq!(consumed1, 5);
     assert_eq!(batch1.len(), 5);
 
     // Consume another 10
     let mut batch2 = Vec::new();
-    let consumed2 = channel.consumer().unwrap().consume_all_up_to(10, |v| batch2.push(*v));
+    let consumed2 = channel.consumer().expect("no other consumer exists").consume_all_up_to(10, |v| batch2.push(*v));
     assert_eq!(consumed2, 10);
 
     // Consume rest
     let mut batch3 = Vec::new();
-    let consumed3 = channel.consumer().unwrap().consume_all_up_to(100, |v| batch3.push(*v));
+    let consumed3 = channel.consumer().expect("no other consumer exists").consume_all_up_to(100, |v| batch3.push(*v));
     assert_eq!(consumed3, 5); // 20 total - 5 - 10 = 5 remaining
 }

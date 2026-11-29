@@ -184,6 +184,7 @@ while sent < 10 {
 }
 
 // Consumer
+// Safety: this is the ring's only consumer (INV-SW-02).
 unsafe {
     ring.consume_batch(|value| {
         println!("Got: {}", value);

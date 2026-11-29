@@ -780,6 +780,9 @@ mod tests {
         let ring: StackRing<u64, 16> = StackRing::new();
 
         // Write 4 items
+        // Safety: single thread, so this is the ring's only producer
+        // (INV-SW-01) and consumer (INV-SW-02); every reserved slot is
+        // written before it is committed (INV-INIT-01).
         unsafe {
             let (ptr, len) = ring.reserve(4).expect("reserve failed");
             assert_eq!(len, 4);
@@ -795,6 +798,9 @@ mod tests {
 
         // Consume and verify
         let mut values = Vec::new();
+        // Safety: single thread, so this is the ring's only producer
+        // (INV-SW-01) and consumer (INV-SW-02); every reserved slot is
+        // written before it is committed (INV-INIT-01).
         unsafe {
             ring.consume_batch(|v| values.push(*v));
         }
@@ -809,15 +815,21 @@ mod tests {
 
         // Fill to near capacity
         for i in 0..6 {
+            // Safety: single thread, so this is the ring's only producer
+            // (INV-SW-01) and consumer (INV-SW-02); every reserved slot is
+            // written before it is committed (INV-INIT-01).
             unsafe {
                 let (ptr, len) = ring.reserve(1).unwrap();
-                *ptr = i;
+                ptr.write(i);
                 ring.commit(len);
             }
         }
 
         // Consume some
         let mut sum = 0u64;
+        // Safety: single thread, so this is the ring's only producer
+        // (INV-SW-01) and consumer (INV-SW-02); every reserved slot is
+        // written before it is committed (INV-INIT-01).
         unsafe {
             ring.consume_up_to(4, |v| sum += v);
         }
@@ -825,15 +837,21 @@ mod tests {
 
         // Add more (should wrap around)
         for i in 10..14 {
+            // Safety: single thread, so this is the ring's only producer
+            // (INV-SW-01) and consumer (INV-SW-02); every reserved slot is
+            // written before it is committed (INV-INIT-01).
             unsafe {
                 let (ptr, len) = ring.reserve(1).unwrap();
-                *ptr = i;
+                ptr.write(i);
                 ring.commit(len);
             }
         }
 
         // Consume all remaining
         let mut values = Vec::new();
+        // Safety: single thread, so this is the ring's only producer
+        // (INV-SW-01) and consumer (INV-SW-02); every reserved slot is
+        // written before it is committed (INV-INIT-01).
         unsafe {
             ring.consume_batch(|v| values.push(*v));
         }
@@ -846,9 +864,12 @@ mod tests {
 
         // Fill completely
         for i in 0..8 {
+            // Safety: single thread, so this is the ring's only producer
+            // (INV-SW-01) and consumer (INV-SW-02); every reserved slot is
+            // written before it is committed (INV-INIT-01).
             unsafe {
                 let (ptr, len) = ring.reserve(1).unwrap();
-                *ptr = i;
+                ptr.write(i);
                 ring.commit(len);
             }
         }
@@ -857,6 +878,9 @@ mod tests {
         assert_eq!(ring.len(), 8);
 
         // Reserve should fail when full
+        // Safety: single thread, so this is the ring's only producer
+        // (INV-SW-01) and consumer (INV-SW-02); every reserved slot is
+        // written before it is committed (INV-INIT-01).
         unsafe {
             assert!(ring.reserve(1).is_none());
         }
@@ -871,6 +895,9 @@ mod tests {
         assert!(ring.is_closed());
 
         // Reserve should fail when closed
+        // Safety: single thread, so this is the ring's only producer
+        // (INV-SW-01) and consumer (INV-SW-02); every reserved slot is
+        // written before it is committed (INV-INIT-01).
         unsafe {
             assert!(ring.reserve(1).is_none());
         }
@@ -882,36 +909,51 @@ mod tests {
 
         // Position at index 6
         for i in 0..6 {
+            // Safety: single thread, so this is the ring's only producer
+            // (INV-SW-01) and consumer (INV-SW-02); every reserved slot is
+            // written before it is committed (INV-INIT-01).
             unsafe {
                 let (ptr, len) = ring.reserve(1).unwrap();
-                *ptr = i;
+                ptr.write(i);
                 ring.commit(len);
             }
         }
+        // Safety: single thread, so this is the ring's only producer
+        // (INV-SW-01) and consumer (INV-SW-02); every reserved slot is
+        // written before it is committed (INV-INIT-01).
         unsafe {
             ring.consume_batch(|_| {});
         }
 
         // Now head and tail are at 6. Reserve 4 should return 2 (wrap).
+        // Safety: single thread, so this is the ring's only producer
+        // (INV-SW-01) and consumer (INV-SW-02); every reserved slot is
+        // written before it is committed (INV-INIT-01).
         unsafe {
             let (ptr, len) = ring.reserve(4).unwrap();
             assert_eq!(len, 2); // Only 2 contiguous slots before wrap
-            *ptr = 100;
+            ptr.write(100);
             ptr.add(1).write(101);
             ring.commit(len);
         }
 
         // Reserve remaining 2
+        // Safety: single thread, so this is the ring's only producer
+        // (INV-SW-01) and consumer (INV-SW-02); every reserved slot is
+        // written before it is committed (INV-INIT-01).
         unsafe {
             let (ptr, len) = ring.reserve(2).unwrap();
             assert_eq!(len, 2);
-            *ptr = 102;
+            ptr.write(102);
             ptr.add(1).write(103);
             ring.commit(len);
         }
 
         // Verify all values
         let mut values = Vec::new();
+        // Safety: single thread, so this is the ring's only producer
+        // (INV-SW-01) and consumer (INV-SW-02); every reserved slot is
+        // written before it is committed (INV-INIT-01).
         unsafe {
             ring.consume_batch(|v| values.push(*v));
         }
@@ -939,6 +981,9 @@ mod tests {
 
             // Write 5 items
             for i in 0..5 {
+                // Safety: single thread, so this is the ring's only producer
+                // (INV-SW-01) and consumer (INV-SW-02); every reserved slot is
+                // written before it is committed (INV-INIT-01).
                 unsafe {
                     let (ptr, _) = ring.reserve(1).unwrap();
                     std::ptr::write(ptr, DropTracker(i));
@@ -947,6 +992,9 @@ mod tests {
             }
 
             // Consume only 2
+            // Safety: single thread, so this is the ring's only producer
+            // (INV-SW-01) and consumer (INV-SW-02); every reserved slot is
+            // written before it is committed (INV-INIT-01).
             unsafe {
                 ring.consume_up_to(2, |_| {});
             }
@@ -1004,6 +1052,9 @@ mod tests {
 
         // Write strings
         for i in 0..3 {
+            // Safety: single thread, so this is the ring's only producer
+            // (INV-SW-01) and consumer (INV-SW-02); every reserved slot is
+            // written before it is committed (INV-INIT-01).
             unsafe {
                 let (ptr, _) = ring.reserve(1).unwrap();
                 std::ptr::write(ptr, format!("item_{}", i));
@@ -1013,6 +1064,9 @@ mod tests {
 
         // Consume with ownership transfer
         let mut collected = Vec::new();
+        // Safety: single thread, so this is the ring's only producer
+        // (INV-SW-01) and consumer (INV-SW-02); every reserved slot is
+        // written before it is committed (INV-INIT-01).
         unsafe {
             ring.consume_batch_owned(|s| collected.push(s));
         }

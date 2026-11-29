@@ -5,12 +5,24 @@
 
 #![cfg(feature = "stack-ring")]
 
-use ringmpsc_rs::StackRing;
+use ringmpsc_rs::{Backoff, StackRing};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 
 const MSG_COUNT: u64 = 100_000;
+
+/// Closes the ring when the producer thread exits, by return or by panic
+/// (#41). The consumer stops once the ring is closed and empty, so a
+/// producer panic ends the test with that panic (re-raised by `join`)
+/// instead of a consumer waiting forever.
+struct CloseOnDrop<'a, T, const N: usize>(&'a StackRing<T, N>);
+
+impl<T, const N: usize> Drop for CloseOnDrop<'_, T, N> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
 
 /// Test basic SPSC pattern with separate producer and consumer threads.
 #[test]
@@ -27,7 +39,9 @@ fn test_stack_ring_spsc_threads() {
 
     // Producer thread
     let producer = thread::spawn(move || {
+        let _close = CloseOnDrop(ring);
         let mut sent = 0u64;
+        let mut backoff = Backoff::new();
         while sent < MSG_COUNT {
             // Safety: this thread is the ring's only producer (INV-SW-01). It
             // writes every reserved slot before commit(len), so commit publishes
@@ -37,18 +51,19 @@ fn test_stack_ring_spsc_threads() {
                     ptr.write(sent);
                     ring.commit(len);
                     sent += 1;
+                    backoff.reset();
                 } else {
-                    std::hint::spin_loop();
+                    backoff.snooze();
                 }
             }
         }
-        ring.close();
     });
 
     // Consumer thread
     let consumer = thread::spawn(move || {
         let mut sum = 0u64;
         let mut count = 0u64;
+        let mut backoff = Backoff::new();
         loop {
             // Safety: this thread is the ring's only consumer (INV-SW-02).
             unsafe {
@@ -56,11 +71,12 @@ fn test_stack_ring_spsc_threads() {
                     sum += v;
                 });
                 count += consumed as u64;
-                if consumed == 0 {
-                    if ring.is_closed() && ring.is_empty() {
-                        break;
-                    }
-                    std::hint::spin_loop();
+                if consumed > 0 {
+                    backoff.reset();
+                } else if ring.is_closed() && ring.is_empty() {
+                    break;
+                } else {
+                    backoff.snooze();
                 }
             }
         }
@@ -92,7 +108,9 @@ fn test_stack_ring_fifo_order() {
     let ring: &'static StackRing<u64, 1024> = unsafe { &*ring_ptr };
 
     let producer = thread::spawn(move || {
+        let _close = CloseOnDrop(ring);
         for i in 0..10_000u64 {
+            let mut backoff = Backoff::new();
             loop {
                 // Safety: this thread is the ring's only producer (INV-SW-01). It
                 // writes every reserved slot before commit(len), so commit publishes
@@ -104,15 +122,15 @@ fn test_stack_ring_fifo_order() {
                         break;
                     }
                 }
-                std::hint::spin_loop();
+                backoff.snooze();
             }
         }
-        ring.close();
     });
 
     let consumer = thread::spawn(move || {
         let mut expected = 0u64;
         let mut violations = 0u64;
+        let mut backoff = Backoff::new();
 
         loop {
             // Safety: this thread is the ring's only consumer (INV-SW-02).
@@ -123,8 +141,12 @@ fn test_stack_ring_fifo_order() {
                     }
                     expected += 1;
                 });
-                if consumed == 0 && ring.is_closed() && ring.is_empty() {
+                if consumed > 0 {
+                    backoff.reset();
+                } else if ring.is_closed() && ring.is_empty() {
                     break;
+                } else {
+                    backoff.snooze();
                 }
             }
         }
@@ -153,6 +175,9 @@ fn test_stack_ring_batch_wrap() {
         let mut sent_this_batch = 0;
 
         while sent_this_batch < batch_size {
+            // Safety: single thread, so this is the ring's only producer
+            // (INV-SW-01). Every reserved slot is written before commit(len)
+            // (INV-INIT-01).
             unsafe {
                 if let Some((ptr, len)) = ring.reserve(batch_size - sent_this_batch) {
                     for i in 0..len {
@@ -166,6 +191,7 @@ fn test_stack_ring_batch_wrap() {
         }
 
         // Read all
+        // Safety: single thread, so this is the ring's only consumer (INV-SW-02).
         unsafe {
             ring.consume_batch(|_| {
                 total_received += 1;
@@ -189,7 +215,9 @@ fn test_stack_ring_stress() {
     let messages = 500_000u64;
 
     let producer = thread::spawn(move || {
+        let _close = CloseOnDrop(ring);
         let mut sent = 0u64;
+        let mut backoff = Backoff::new();
         while sent < messages {
             let batch = ((messages - sent) as usize).min(64);
             // Safety: this thread is the ring's only producer (INV-SW-01). It
@@ -202,24 +230,29 @@ fn test_stack_ring_stress() {
                     }
                     ring.commit(len);
                     sent += len as u64;
+                    backoff.reset();
                 } else {
-                    std::hint::spin_loop();
+                    backoff.snooze();
                 }
             }
         }
-        ring.close();
         sent
     });
 
     let consumer = thread::spawn(move || {
         let mut received = 0u64;
+        let mut backoff = Backoff::new();
         loop {
             // Safety: this thread is the ring's only consumer (INV-SW-02).
             unsafe {
                 let count = ring.consume_batch(|_| {});
                 received += count as u64;
-                if count == 0 && ring.is_closed() && ring.is_empty() {
+                if count > 0 {
+                    backoff.reset();
+                } else if ring.is_closed() && ring.is_empty() {
                     break;
+                } else {
+                    backoff.snooze();
                 }
             }
         }
@@ -258,14 +291,18 @@ fn test_stack_ring_string_type() {
 
         // Write 20 items
         for i in 0..20 {
+            // Safety: single thread, so this is the ring's only producer
+            // (INV-SW-01); the one reserved slot is written before commit(1)
+            // (INV-INIT-01).
             unsafe {
-                let (ptr, _) = ring.reserve(1).unwrap();
+                let (ptr, _) = ring.reserve(1).expect("ring has room for 20 items");
                 std::ptr::write(ptr, TrackedString(format!("item_{}", i)));
                 ring.commit(1);
             }
         }
 
         // Consume 10
+        // Safety: single thread, so this is the ring's only consumer (INV-SW-02).
         unsafe {
             ring.consume_up_to(10, |_| {});
         }
@@ -285,10 +322,11 @@ fn test_stack_ring_string_type() {
 #[test]
 fn test_stack_ring_peek_after_consume_batch() {
     let ring = StackRing::<u64, 4>::new();
-    // SAFETY: single thread, so this is the only producer and consumer; each
-    // reserve is followed by writing exactly the reserved slot and committing.
+    // SAFETY: single thread, so this is the only producer (INV-SW-01) and
+    // consumer (INV-SW-02); each reserve is followed by writing exactly the
+    // reserved slot (INV-INIT-01) and committing.
     unsafe {
-        let (ptr, len) = ring.reserve(1).unwrap();
+        let (ptr, len) = ring.reserve(1).expect("empty ring has room");
         assert_eq!(len, 1);
         ptr.write(7);
         ring.commit(1);
@@ -296,10 +334,10 @@ fn test_stack_ring_peek_after_consume_batch() {
         assert_eq!(ring.consume_batch(|_| {}), 1); // head = 1, cached_tail = 0
         assert!(ring.peek().is_none(), "empty ring must have nothing to peek");
 
-        let (ptr, _) = ring.reserve(1).unwrap();
+        let (ptr, _) = ring.reserve(1).expect("ring has room");
         ptr.write(8);
         ring.commit(1);
-        let (ptr, len) = ring.peek().unwrap();
+        let (ptr, len) = ring.peek().expect("one item to peek");
         assert_eq!(len, 1);
         assert_eq!(*ptr, 8);
     }
