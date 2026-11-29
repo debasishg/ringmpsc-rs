@@ -639,7 +639,14 @@ impl<T, A: BufferAllocator> Producer<T, A> {
         unsafe { self.channel.rings[self.id].push_shared(item) }
     }
 
-    /// Batch send (convenience).
+    /// Batch send: copies `items` in order and returns how many it sent.
+    ///
+    /// It keeps reserving until the whole batch is sent or a reserve finds
+    /// the ring full or closed, and never waits for space. So it may send
+    /// fewer than `items.len()` (0 if the ring is full or closed): send the
+    /// rest later. With a consumer draining at the same time, one call can
+    /// send more than was free when it started, up to the whole batch, even
+    /// a batch larger than the capacity. Counts as one batch in the metrics.
     #[inline]
     pub fn send(&self, items: &[T]) -> usize
     where
@@ -787,5 +794,71 @@ mod tests {
         ch.close();
 
         assert!(matches!(ch.register(), Err(ChannelError::Closed)));
+    }
+
+    // #50: a batch send sends what fits, not all-or-nothing. 16-slot rings.
+
+    /// Collects every item the consumer can take now.
+    fn drain(ch: &Channel<u64>) -> Vec<u64> {
+        let mut out = Vec::new();
+        ch.consumer().expect("no other consumer exists").consume_all(|v| out.push(*v));
+        out
+    }
+
+    #[test]
+    fn send_larger_than_capacity_fills_the_ring() {
+        let ch = Channel::<u64>::new(Config::new(4, 1, false));
+        let p = ch.register().expect("register producer");
+        let items: Vec<u64> = (0..20).collect();
+        assert_eq!(p.send(&items), 16, "sends up to the capacity");
+        assert_eq!(drain(&ch), (0..16).collect::<Vec<u64>>());
+        assert_eq!(p.send(&items[16..]), 4, "the rest goes on the next call");
+        assert_eq!(drain(&ch), (16..20).collect::<Vec<u64>>());
+    }
+
+    #[test]
+    fn send_into_partly_full_ring_sends_what_fits() {
+        let ch = Channel::<u64>::new(Config::new(4, 1, false));
+        let p = ch.register().expect("register producer");
+        assert_eq!(p.send(&(0..10).collect::<Vec<u64>>()), 10);
+        assert_eq!(p.send(&(10..20).collect::<Vec<u64>>()), 6, "6 of 16 slots are free");
+        assert_eq!(p.send(&[99]), 0, "a full ring sends nothing");
+        assert_eq!(drain(&ch), (0..16).collect::<Vec<u64>>());
+    }
+
+    #[test]
+    fn send_across_the_end_of_the_buffer_sends_the_whole_batch() {
+        let ch = Channel::<u64>::new(Config::new(4, 1, false));
+        let p = ch.register().expect("register producer");
+        assert_eq!(p.send(&[0; 12]), 12);
+        assert_eq!(drain(&ch).len(), 12);
+        // 16 slots free, but only 4 before the end of the buffer.
+        let items: Vec<u64> = (100..110).collect();
+        assert_eq!(p.send(&items), 10, "continues from the start of the buffer");
+        assert_eq!(drain(&ch), items);
+    }
+
+    #[test]
+    fn reserve_is_still_all_or_nothing() {
+        let ch = Channel::<u64>::new(Config::new(4, 1, false));
+        let mut p = ch.register().expect("register producer");
+        assert_eq!(p.send(&[0; 10]), 10);
+        assert!(p.reserve(7).is_none(), "6 free: reserve(7) must not shrink to fit");
+        assert!(p.reserve(17).is_none(), "more than the capacity");
+        assert_eq!(p.reserve(6).expect("6 slots are free").len(), 6);
+    }
+
+    #[test]
+    fn send_across_the_wrap_counts_one_batch() {
+        // 8 slots, metrics on.
+        let ch = Channel::<u64>::new(Config::new(3, 1, true));
+        let p = ch.register().expect("register producer");
+        assert_eq!(p.send(&[0; 6]), 6);
+        assert_eq!(drain(&ch).len(), 6);
+        // Tail at 6: this send commits twice (2 slots, then 6).
+        assert_eq!(p.send(&[0; 8]), 8);
+        let m = ch.metrics();
+        assert_eq!(m.messages_sent, 14);
+        assert_eq!(m.batches_sent, 2, "one batch per send call, not per commit");
     }
 }

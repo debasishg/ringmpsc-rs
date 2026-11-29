@@ -377,15 +377,47 @@ impl<T, A: BufferAllocator> Ring<T, A> {
     /// does `&Producer` for `push_shared` / `send_shared`, which leave no
     /// reservation outstanding: `Producer` is the only route to its ring and
     /// is `!Sync`, so its calls stay on one thread.
-    #[allow(clippy::cast_possible_truncation)]
     pub(crate) unsafe fn reserve_shared(&self, n: usize) -> Option<Reservation<'_, T, A>> {
+        // SAFETY: forwarded from this function's own precondition (INV-SW-01).
+        unsafe { self.reserve_impl(n, false) }
+    }
+
+    /// Reserve up to `n` slots: as many as are free, at most `n` and the
+    /// capacity. Returns `None` only if no slot is free, `n` is 0, or the ring
+    /// is closed. Like every reservation, the window may also stop at the end
+    /// of the buffer (INV-RES-01). Batch `send` uses this, so a batch larger
+    /// than the free space sends what fits (#50).
+    ///
+    /// # Safety
+    ///
+    /// Same obligation as [`Ring::reserve_shared`].
+    pub(crate) unsafe fn reserve_up_to_shared(&self, n: usize) -> Option<Reservation<'_, T, A>> {
+        // SAFETY: forwarded from this function's own precondition (INV-SW-01).
+        unsafe { self.reserve_impl(n, true) }
+    }
+
+    /// The body of `reserve_shared` (`partial = false`: all `n` slots or
+    /// `None`) and `reserve_up_to_shared` (`partial = true`: up to `n`).
+    ///
+    /// Either way the reservation never asks for more than `free_space`
+    /// reports, against the cached head or the refreshed one, which is what
+    /// `make_reservation`'s safety argument needs.
+    ///
+    /// # Safety
+    ///
+    /// Same obligation as [`Ring::reserve_shared`].
+    #[allow(clippy::cast_possible_truncation)]
+    #[inline]
+    unsafe fn reserve_impl(&self, n: usize, partial: bool) -> Option<Reservation<'_, T, A>> {
         // A closed ring accepts no new writes, as `StackRing::reserve` already
         // does (#45). Relaxed is enough: this only decides whether to write,
         // and no data the closer wrote is read here. A `close()` that races
         // with this call may or may not be seen, as for any concurrent close.
-        if n == 0 || n > self.capacity() || self.closed.load(Ordering::Relaxed) {
+        if n == 0 || (!partial && n > self.capacity()) || self.closed.load(Ordering::Relaxed) {
             return None;
         }
+        // A partial reservation never needs more than the whole buffer.
+        let n = if n > self.capacity() { self.capacity() } else { n };
 
         let tail = self.tail.load(Ordering::Relaxed);
 
@@ -410,11 +442,15 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         unsafe { *self.cached_head.get() = head; }
 
         let space = crate::window::free_space(tail, head, self.capacity());
-        if space < n {
+        let take = if space >= n {
+            n
+        } else if partial && space > 0 {
+            space
+        } else {
             return None;
-        }
+        };
 
-        Some(self.make_reservation(tail, n))
+        Some(self.make_reservation(tail, take))
     }
 
     /// Reserve with adaptive backoff. Spins, yields, then gives up.
@@ -456,8 +492,9 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         // SAFETY: Buffer access is safe because:
         // 1. [idx, idx+contiguous) is within the buffer and disjoint from the
         //    consumer's [head, tail) (INV-MEM-02, INV-SEQ-01, and INV-ORD-03 with
-        //    INV-SEQ-03 for `head ≤ tail` without wrap). `reserve` sizes `n`
-        //    against the cached head, which is conservative because
+        //    INV-SEQ-03 for `head ≤ tail` without wrap). `reserve_impl` never
+        //    asks for more than `free_space` against the cached or refreshed
+        //    head. The cached one is conservative because
         //    `cached_head ≤ head` and `tail - cached_head ≤ capacity` (INV-SEQ-04).
         //    [lean: write_window_spec, reservation_disjoint, free_space_stale_conservative]
         // 2. These slots are not being read by consumer (they're beyond current tail)
@@ -477,7 +514,7 @@ impl<T, A: BufferAllocator> Ring<T, A> {
     /// # TLA+ Action: `ProducerWrite`
     /// Pre:  `(tail - head) < Capacity`
     /// Post: `tail' = tail + n`, data published via Release store
-    pub(crate) fn commit_internal(&self, n: usize) {
+    pub(crate) fn commit_internal(&self, n: usize, count_batch: bool) {
         let tail = self.tail.load(Ordering::Relaxed);
         let new_tail = tail.wrapping_add(n as u64);
         let head = self.head.load(Ordering::Relaxed);
@@ -495,7 +532,9 @@ impl<T, A: BufferAllocator> Ring<T, A> {
 
         if self.config.enable_metrics {
             self.metrics.add_messages_sent(n as u64);
-            self.metrics.add_batches_sent(1);
+            if count_batch {
+                self.metrics.add_batches_sent(1);
+            }
         }
     }
 
@@ -1007,7 +1046,14 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         })
     }
 
-    /// Batch send (convenience).
+    /// Batch send: copies `items` in order and returns how many it sent.
+    ///
+    /// It keeps reserving until the whole batch is sent or a reserve finds
+    /// the ring full or closed, and never waits for space. So it may send
+    /// fewer than `items.len()` (0 if the ring is full or closed): send the
+    /// rest later. With a consumer draining at the same time, one call can
+    /// send more than was free when it started, up to the whole batch, even
+    /// a batch larger than the capacity. Counts as one batch in the metrics.
     pub fn send(&mut self, items: &[T]) -> usize
     where
         T: Copy,
@@ -1025,11 +1071,29 @@ impl<T, A: BufferAllocator> Ring<T, A> {
     where
         T: Copy,
     {
-        // SAFETY: forwarded from this function's own precondition.
-        unsafe { self.reserve_shared(items.len()) }.map_or(0, |mut reservation| {
-            reservation.extend_from_slice(items);
-            reservation.commit()
-        })
+        // Loop: each pass takes what is free, and a window that stops at the
+        // end of the buffer is followed by one from its start (#50).
+        let mut sent = 0;
+        while sent < items.len() {
+            // SAFETY: forwarded from this function's own precondition
+            // (INV-SW-01). The previous pass committed its reservation, so
+            // none is outstanding.
+            let Some(mut reservation) = (unsafe { self.reserve_up_to_shared(items.len() - sent) })
+            else {
+                break; // full or closed
+            };
+            let written = reservation.extend_from_slice(&items[sent..]);
+            // INV-RES-01: a reservation holds at least one slot and items
+            // remain, so every pass makes progress.
+            crate::invariants::debug_assert_reservation_progress!(written);
+            reservation.commit_uncounted();
+            sent += written;
+        }
+        // One batch per `send` call, however many passes it took.
+        if sent > 0 && self.config.enable_metrics {
+            self.metrics.add_batches_sent(1);
+        }
+        sent
     }
 
     /// Batch receive (convenience).

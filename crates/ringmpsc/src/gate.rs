@@ -138,8 +138,8 @@ impl<W: AtomicWord> Drop for SectionImpl<'_, W> {
 /// [`close`](Self::close), do the final drain only once
 /// [`is_quiet`](Self::is_quiet) returns `true`: then every send that got a
 /// section has committed. Sections must be short and non-blocking (a reserve
-/// and a commit, never a wait for space), because the consumer waits for
-/// them.
+/// and a commit, or a batch `send`'s run of them, which stops when the ring
+/// is full; never a wait for space), because the consumer waits for them.
 ///
 /// ```
 /// use ringmpsc_rs::{Channel, Config, SendGates};
