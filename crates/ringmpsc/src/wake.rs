@@ -202,9 +202,7 @@ pub fn wake_flag() -> (Arc<WakeFlag>, WakeConsumer) {
 
 #[cfg(test)]
 mod tests {
-    use super::{wake_flag, WakeConsumerImpl, WakeFlagImpl};
-    use crate::registry::AtomicWord;
-    use std::sync::atomic::AtomicUsize;
+    use super::wake_flag;
 
     #[test]
     fn producers_see_the_consumer_park_and_wake() {
@@ -223,6 +221,12 @@ mod tests {
     #[cfg(debug_assertions)]
     #[should_panic(expected = "INV-CH-06 violated")]
     fn a_second_writer_trips_the_check() {
+        // Imported here: the test is debug-only, so module-level imports
+        // would be unused in release builds.
+        use super::{WakeConsumerImpl, WakeFlagImpl};
+        use crate::registry::AtomicWord;
+        use std::sync::atomic::AtomicUsize;
+
         let flag = WakeFlagImpl::from_word(AtomicUsize::new(0));
         let mut consumer = WakeConsumerImpl::new();
         flag.word.store_relaxed(1); // not the consumer
