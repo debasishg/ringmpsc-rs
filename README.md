@@ -53,19 +53,63 @@ Producer 3 ──→ [Ring 3] ──┘
 
 ## Performance
 
-Benchmarked on Apple M2 (release build, `ringmpsc` crate):
+Criterion medians from `cargo bench -p ringmpsc-rs` (release build), plus the `bench_final` binary. The numbers depend a lot on how many performance cores the machine has, so each table names its machine and the commit it measured.
 
-| Configuration | Throughput |
-|--------------|------------|
-| SPSC (heap) | 2.97 B msg/s |
-| SPSC (stack) | **5.94 B msg/s** |
-| MPSC 4P (heap) | 2.73 B msg/s |
-| MPSC 4P (stack) | **6.71 B msg/s** |
-| MPSC 8P (stack) | 4.76 B msg/s |
+### Apple M1 (MacBook Air, 16 GB) — `main` at `b1a26d8`, November 2026
 
-Stack-allocated rings (`StackRing<T, N>`) achieve **2-3× better throughput** due to improved cache locality.
+4 performance and 4 efficiency cores. Runs with more than 4 busy threads (the 8-producer rows) spill onto the efficiency cores.
 
-### Apple M5 Pro (48 GB RAM)
+#### Core Throughput (`--bench throughput`)
+
+| Benchmark | Throughput |
+|-----------|-----------|
+| SPSC (heap) | 3.00 Gelem/s |
+| MPSC 2P (heap) | 2.94 Gelem/s |
+| MPSC 4P (heap) | 2.66 Gelem/s |
+| MPSC 8P (heap) | 1.87 Gelem/s |
+| Batch 256 | 1.62 Gelem/s |
+| Batch 1024 | 2.43 Gelem/s |
+| Batch 4096 | 2.86 Gelem/s |
+| Batch 16384 | 2.99 Gelem/s |
+| Zero-copy reserve/commit | 538 Melem/s |
+| Contention, 4P small ring | 76 Melem/s |
+| Contention, 8P small ring | 59 Melem/s |
+
+#### Stack vs Heap (`--features stack-ring --bench stack_vs_heap`)
+
+| Benchmark | Heap | Stack |
+|-----------|------|-------|
+| Single-thread | 1.46 Gelem/s | 1.46 Gelem/s |
+| SPSC | 7.00 Gelem/s | 6.16 Gelem/s |
+| MPSC 2P | 6.32 Gelem/s | 4.67 Gelem/s |
+| MPSC 4P | 7.22 Gelem/s | 6.17 Gelem/s |
+| MPSC 8P | 5.80 Gelem/s | 4.52 Gelem/s |
+
+The heap and stack cases in this benchmark no longer write the same way. The heap ones write with `Reservation::extend`, which the compiler can vectorize; the stack ones still write one slot at a time through a raw pointer. So the table compares write loops as much as ring layouts. On the same M1 at `a2affaf` (April 2026), before the heap cases switched to `extend`, the stack ring was 2.1× faster for SPSC (6.38 vs 2.98 Gelem/s). The 8P rows vary by about ±10% between runs.
+
+#### Allocator (`--bench allocator`)
+
+| Benchmark | Heap | Aligned 128 |
+|-----------|------|-------------|
+| Single-thread | 1.46 Gelem/s | 1.46 Gelem/s |
+| SPSC threaded | 2.96 Gelem/s | 2.96 Gelem/s |
+| MPSC 4P | 2.83 Gelem/s | 2.84 Gelem/s |
+
+#### End-to-End (`bench_final`, 500M msgs/producer, batch 32768, 64K-slot ring)
+
+| Config | Aggregate Throughput |
+|--------|---------------------|
+| 1P × 1C | 8.21 B msg/s |
+| 2P × 2C | 17.77 B msg/s |
+| 4P × 4C | 17.71 B msg/s |
+| 6P × 6C | 19.32 B msg/s |
+| 8P × 8C | 15.27 B msg/s |
+
+Read these as an upper bound on producer write speed, not as a full message pipeline. Each consumer's callback ignores its `u32` items, so the compiler can skip reading them, and the 256 KB ring stays in cache. Scaling stops at 2P × 2C, where the 4 performance cores are all busy.
+
+### Apple M5 Pro (48 GB RAM) — `a2affaf`, April 2026
+
+These figures predate many changes to the code and to the benchmarks themselves. Since then the heap cases of `stack_vs_heap` and the whole of `bench_final` were rewritten (#33, #40, and `c52e4db`, which gave each producer its own channel), so those rows can't be compared with the M1 tables above. The `throughput` and `allocator` rows are closer to comparable.
 
 **Criterion benchmarks** (100 samples, release build):
 
@@ -111,7 +155,7 @@ Stack-allocated rings (`StackRing<T, N>`) achieve **2-3× better throughput** du
 | 6P × 6C | 12.53 B msg/s |
 | 8P × 8C | **16.85 B msg/s** |
 
-Near-linear scaling: ~2× throughput per doubling of producers. Stack channel peaks at **9.39 Gelem/s** (4P), a **2.45× speedup** over heap.
+On this machine, with the code of the time, throughput roughly doubled with each doubling of producers, and the stack channel peaked at 9.39 Gelem/s (4P), 2.45× the heap channel.
 
 ## Quick Start
 
