@@ -71,8 +71,9 @@ pin_project! {
 /// wait made of a local `Notified` registers nothing once `poll_next`
 /// returns `Pending`: the receiver would only wake on its poll tick. This
 /// future owns its `Arc<Notify>`, so the receiver stores it and a sender's
-/// `notify_one()` (after a send, or after ending a section past a close) or
-/// a close's notify wakes the task.
+/// `notify_one()` or a close's notify wakes the task. A sender notifies after
+/// a send only if the wake flag shows the receiver may be parked
+/// (INV-SINK-03), and always after ending a section past a close.
 type NotifyWait = Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
 
 /// A new wait on `notify`, created unpolled.
@@ -348,7 +349,8 @@ impl<T: Send + 'static> Stream for RingReceiver<T> {
 /// has ended, and its Acquire makes their commits visible, so the drain
 /// after it sees every item a send reported as `Ok`. Until then this waits
 /// on `data_notify`, which a sender ending a section after the close
-/// signals, in a wait stored across polls; each new wait is followed by one
+/// always signals (whatever the wake flag says, INV-SINK-03), in a wait
+/// stored across polls; each new wait is followed by one
 /// more check, so a section that ends before the wait registers isn't missed.
 /// The poll timer is a fallback, for a section ended by a panicking sender.
 #[allow(clippy::too_many_arguments)]

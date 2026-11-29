@@ -74,6 +74,9 @@ Each crate has `src/invariants.rs` with `debug_assert!` macros keyed to `INV-*` 
 | Single-writer cache (`UnsafeCell`) | n/a |
 | Publish data to consumer | `Release` |
 | Read published data | `Acquire` |
+| Store-buffering handshake: `WakeFlag` (`ringmpsc/src/wake.rs`, INV-CH-06) | `fence(SeqCst)` on both sides |
+
+`SeqCst` appears nowhere else. The `WakeFlag` fences are the one exception: each side stores, then loads the other side's word (commit then flag; flag then tail), and only two `SeqCst` fences stop both loads from reading the old values. Weakening them to `AcqRel` brings back the lost wake-up; the loom tests `loom_wake_flag_no_lost_wakeup*` fail without them.
 
 ### Reservation API — Critical Footgun
 `reserve(n)` **may return fewer slots than `n`** due to ring wrap-around. Always loop:
@@ -142,7 +145,7 @@ See `SKILLS.md` at the workspace root for the full hierarchy. Quick reference:
 | `/test-workspace` | Full test matrix, all crates + feature flags |
 | `/test-crate <pkg>` | Single crate, all feature combos |
 | `/audit-unsafe` | Unsafe blocks missing `// Safety:` or INV-* citation |
-| `/audit-ordering` | Atomic ordering correctness (no SeqCst, correct Acquire/Release) |
+| `/audit-ordering` | Atomic ordering correctness (no SeqCst outside the `WakeFlag` fences, correct Acquire/Release) |
 | `/new-crate <name>` | Scaffold Cargo.toml, spec.md, invariants.rs, SKILLS.md |
 | `/spec-sync` | Diff INV-* IDs between spec.md and invariants.rs |
 | `/bench [target]` | Criterion benchmarks with results summary |

@@ -3,7 +3,7 @@
 use crate::error::StreamError;
 use crate::invariants::{debug_assert_data_notified, debug_assert_item_preserved};
 use crate::shutdown::ShutdownState;
-use ringmpsc_rs::Producer;
+use ringmpsc_rs::{Producer, SendSection};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -99,7 +99,7 @@ use exclusive::ExclusiveProducer;
 
 /// The outcome of one attempt to put an item in the ring.
 enum Push<T> {
-    /// Committed, and the receiver notified.
+    /// Committed; the receiver was notified if it may be parked (INV-SINK-03).
     Sent,
     /// The ring is full; the item is handed back.
     Full(T),
@@ -129,19 +129,7 @@ fn push_one<T>(
             unreachable!("a one-slot reservation has room for one item");
         }
         reservation.commit();
-        // End the section after the commit: its Release publishes the item
-        // to a receiver that sees the gates quiet. The notify below also
-        // wakes a receiver waiting for that.
-        let _ = section.end();
-        // Only if the receiver may be parked: notify_one() is a SeqCst CAS on
-        // the one Notify every sender shares, so calling it on every send
-        // made senders contend (#49). Running, the receiver drains anyway.
-        let may_wait = shutdown_state.receiver_may_wait();
-        if may_wait {
-            data_notify.notify_one();
-        }
-        // INV-SINK-03: a receiver that may be parked was notified
-        debug_assert_data_notified!(may_wait, may_wait);
+        end_send(section, shutdown_state, data_notify);
         return Push::Sent;
     }
     if section.end() {
@@ -158,6 +146,34 @@ fn push_one<T>(
     } else {
         Push::Full(item)
     }
+}
+
+/// After a commit: ends the send section and wakes the receiver if it may be
+/// parked (INV-SINK-03).
+///
+/// Two kinds of parked receiver need the wake-up:
+/// - one waiting for data, which sets the wake flag before it parks
+///   (ringmpsc INV-CH-06), so `receiver_may_wait()` reports it;
+/// - one ending the stream, waiting for open sections to end
+///   (INV-SHUT-04). That wait doesn't set the flag, so a section that ends
+///   after the close always notifies. Closes are rare, so this costs nothing
+///   on the hot path.
+///
+/// Otherwise the receiver is running and drains anyway: skipping the notify
+/// keeps senders off the `Notify`'s shared word, whose `notify_one()` is a
+/// `SeqCst` CAS (#49).
+fn end_send(section: SendSection<'_>, shutdown_state: &ShutdownState, data_notify: &Notify) {
+    // End the section after the commit: its Release publishes the item
+    // to a receiver that sees the gates quiet.
+    let closed_meanwhile = section.end();
+    let must_notify = closed_meanwhile || shutdown_state.receiver_may_wait();
+    let mut notified = false;
+    if must_notify {
+        data_notify.notify_one();
+        notified = true;
+    }
+    // INV-SINK-03: a receiver that may be parked was notified.
+    debug_assert_data_notified!(must_notify, notified);
 }
 
 /// The `Sink` path: commit `pending_item`, or wait for space without losing
@@ -355,7 +371,8 @@ impl<T: Send + 'static> Sink<T> for RingSender<T> {
     ///
     /// # Behavior
     ///
-    /// - If ring has space: reserves, commits item, notifies receiver via `data_notify`
+    /// - If ring has space: reserves, commits item, and notifies the receiver via
+    ///   `data_notify` if it may be parked (INV-SINK-03)
     /// - If ring is full: stores item in `pending_item` for later flush
     /// - Never blocks - always returns immediately
     ///
@@ -499,7 +516,7 @@ impl<T: Send + Clone + 'static> RingSender<T> {
 
 #[cfg(test)]
 mod sync_tests {
-    use super::RingSender;
+    use super::{end_send, RingSender};
     use futures::FutureExt;
     use ringmpsc_rs::Config;
     use tokio_stream::StreamExt;
@@ -537,5 +554,63 @@ mod sync_tests {
 
         assert_eq!(rx.next().await, Some(7), "the in-flight send is received");
         assert_eq!(rx.next().await, None);
+    }
+
+    /// Records whether the receiver task was woken.
+    struct WokenFlag(std::sync::atomic::AtomicBool);
+
+    impl std::task::Wake for WokenFlag {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &std::sync::Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A send whose section is open across `rx.shutdown()` must wake the
+    /// receiver waiting for quiet when it ends, whatever the wake flag says
+    /// (#51 review). The poll timer is 60 s, so without that wake-up the
+    /// stream would end only on the next tick. Checked with a waker that
+    /// records the wake-up, not with a timeout.
+    #[tokio::test]
+    async fn send_ending_after_shutdown_wakes_the_receiver() {
+        use futures_core::Stream;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Waker};
+
+        let stream_config =
+            crate::StreamConfig::default().with_poll_interval(std::time::Duration::from_secs(60));
+        let (factory, mut rx) =
+            crate::channel_with_stream_config::<u64>(Config::new(3, 1, false), stream_config);
+        let mut tx = factory.register().expect("one sender");
+
+        // The sender is mid-send: section open, slot reserved and written.
+        let section = tx
+            .shutdown_state
+            .begin_send(tx.producer.id())
+            .expect("channel is open");
+        let mut reservation = tx.producer.reserve(1).expect("empty ring has room");
+        assert!(reservation.push(7).is_ok());
+
+        rx.shutdown();
+        let woken = Arc::new(WokenFlag(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&woken));
+        let mut cx = Context::from_waker(&waker);
+        assert!(
+            std::pin::Pin::new(&mut rx).poll_next(&mut cx).is_pending(),
+            "receiver ended the stream while a send was still committing"
+        );
+        woken.0.store(false, Ordering::SeqCst);
+
+        reservation.commit();
+        end_send(section, &tx.shutdown_state, &tx.data_notify);
+        assert!(
+            woken.0.load(Ordering::SeqCst),
+            "a send that ended after the shutdown didn't wake the receiver waiting for quiet"
+        );
+        assert_eq!(std::pin::Pin::new(&mut rx).poll_next(&mut cx), Poll::Ready(Some(7)));
+        assert_eq!(std::pin::Pin::new(&mut rx).poll_next(&mut cx), Poll::Ready(None));
     }
 }

@@ -122,7 +122,9 @@ Each `RingSender` owns a unique `Producer`. Cloning is not allowed to preserve t
 ```
 successful_send ∧ receiver_may_wait → data_notify.notify_one()
 ```
-After a successful send, the sender notifies the receiver if it may be parked. The receiver sets a wake flag (`ringmpsc_rs::WakeFlag`, ringmpsc INV-CH-06) before it registers on `data_notify` and rechecks the rings (INV-STREAM-05), and clears it at the start of each poll. With a `SeqCst` fence on each side, either that recheck sees the item or the sender sees the flag and notifies, so no wake-up is lost.
+After a successful send, the sender notifies the receiver if it may be parked. A receiver can be parked in two places:
+- **Waiting for data.** It sets a wake flag (`ringmpsc_rs::WakeFlag`, ringmpsc INV-CH-06) before it registers on `data_notify` and rechecks the rings (INV-STREAM-05), and clears it at the start of each poll. With a `SeqCst` fence on each side, either that recheck sees the item or the sender sees the flag and notifies, so no wake-up is lost.
+- **Ending the stream** (INV-SHUT-04), waiting for open send sections to end. That wait doesn't set the flag, so a sender whose section ends after the close (`SendSection::end` returns `true`) always notifies. Closes are rare, so this costs nothing on the hot path.
 
 Senders don't notify a running receiver because `notify_one()` is a `SeqCst` compare-and-swap on the one `Notify` every sender shares. Calling it on every send made senders contend on that cache line, so four senders were slower in total than one (#49). The flag is on its own cache line, which senders only read while the receiver runs.
 

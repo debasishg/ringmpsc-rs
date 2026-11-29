@@ -72,8 +72,8 @@ lost-wakeup race. Pure interval polling adds latency.
 │                                                                 │
 │   Event-Driven Path (fast)                                      │
 │   ┌─────────────────────────────────────────────────────────┐   │
-│   │ Sender: if receiver may be parked (wake flag, #49):      │   │
-│   │           data_notify.notify_one()                       │   │
+│   │ Sender: if receiver may be parked (wake flag, #49):     │   │
+│   │           data_notify.notify_one()                      │   │
 │   │           │                                             │   │
 │   │           ▼                                             │   │
 │   │ Receiver: data_notify.notified()                        │   │
