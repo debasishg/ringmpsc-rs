@@ -6,6 +6,11 @@
 //!
 //! Also benchmarks `StackChannel` vs Channel for MPSC scenarios.
 //!
+//! Waiting threads back off with `Backoff` (spin, then yield) rather than
+//! spinning (#41). That changed the multi-threaded results: throughput
+//! figures recorded before #41 (`main` up to `b1a26d8`) are not directly
+//! comparable with later runs.
+//!
 //! Run with: `cargo bench --features stack-ring --bench stack_vs_heap`
 
 use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};

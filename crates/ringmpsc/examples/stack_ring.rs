@@ -68,8 +68,10 @@ fn example_spsc_basic() {
     let ring: StackRing<u64, 1024> = StackRing::new();
 
     // Producer: write 10 items using reserve/commit, in batches of 5.
-    // reserve(n) may return fewer than n slots (at the end of the buffer), or
-    // None if the ring is full, so loop until each batch is committed.
+    // reserve(n) may return fewer than n slots (at the end of the buffer), so
+    // loop until each batch is committed. A full ring returns None; with no
+    // consumer running here it would never drain, so treat that as fatal
+    // rather than retrying forever.
     let mut produced = 0;
     for batch_start in (0..10).step_by(5) {
         let mut done = 0;
@@ -78,13 +80,14 @@ fn example_spsc_basic() {
             // (INV-SW-01). Every reserved slot is written before commit(len)
             // (INV-INIT-01).
             unsafe {
-                if let Some((ptr, len)) = ring.reserve(5 - done) {
-                    for i in 0..len {
-                        ptr.add(i).write((batch_start + done + i) as u64 * 10);
-                    }
-                    ring.commit(len);
-                    done += len;
+                let (ptr, len) = ring
+                    .reserve(5 - done)
+                    .expect("fatal: ring full, and nothing here consumes from it");
+                for i in 0..len {
+                    ptr.add(i).write((batch_start + done + i) as u64 * 10);
                 }
+                ring.commit(len);
+                done += len;
             }
         }
         produced += done;

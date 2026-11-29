@@ -70,27 +70,26 @@ fn test_stack_channel_per_producer_fifo() {
 
     // Track last seen sequence per producer
     let mut last_seq: HashMap<usize, usize> = HashMap::new();
+    // FIFO violations, recorded rather than asserted inside the drain: a
+    // panic there would skip `receive_all`'s join and leave the producers
+    // running for the rest of the test binary.
+    let mut violations: Vec<String> = Vec::new();
 
     // Consume until we have all items
     let total_received = receive_all(NUM_PRODUCERS * ITEMS_PER_PRODUCER, handles, || {
         let mut consumer = channel.consumer().expect("no other consumer exists");
         consumer.consume_all(|(producer_id, seq)| {
             // Verify FIFO order per producer
-            if let Some(&prev) = last_seq.get(producer_id) {
-                assert_eq!(
-                    *seq,
-                    prev + 1,
-                    "Producer {} FIFO violation: expected {} but got {}",
-                    producer_id,
-                    prev + 1,
-                    seq
-                );
-            } else {
-                assert_eq!(*seq, 0, "Producer {} should start at 0", producer_id);
+            let expected = last_seq.get(producer_id).map_or(0, |prev| prev + 1);
+            if *seq != expected {
+                violations.push(format!(
+                    "producer {producer_id}: expected {expected} but got {seq}"
+                ));
             }
             last_seq.insert(*producer_id, *seq);
         })
     });
+    assert!(violations.is_empty(), "FIFO violations: {violations:?}");
     assert_eq!(total_received, NUM_PRODUCERS * ITEMS_PER_PRODUCER);
 
     // Verify all producers sent complete sequences

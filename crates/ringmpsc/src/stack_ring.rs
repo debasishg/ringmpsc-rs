@@ -819,7 +819,7 @@ mod tests {
             // (INV-SW-01) and consumer (INV-SW-02); every reserved slot is
             // written before it is committed (INV-INIT-01).
             unsafe {
-                let (ptr, len) = ring.reserve(1).unwrap();
+                let (ptr, len) = ring.reserve(1).expect("ring has room");
                 ptr.write(i);
                 ring.commit(len);
             }
@@ -841,7 +841,7 @@ mod tests {
             // (INV-SW-01) and consumer (INV-SW-02); every reserved slot is
             // written before it is committed (INV-INIT-01).
             unsafe {
-                let (ptr, len) = ring.reserve(1).unwrap();
+                let (ptr, len) = ring.reserve(1).expect("ring has room");
                 ptr.write(i);
                 ring.commit(len);
             }
@@ -868,7 +868,7 @@ mod tests {
             // (INV-SW-01) and consumer (INV-SW-02); every reserved slot is
             // written before it is committed (INV-INIT-01).
             unsafe {
-                let (ptr, len) = ring.reserve(1).unwrap();
+                let (ptr, len) = ring.reserve(1).expect("ring has room");
                 ptr.write(i);
                 ring.commit(len);
             }
@@ -913,7 +913,7 @@ mod tests {
             // (INV-SW-01) and consumer (INV-SW-02); every reserved slot is
             // written before it is committed (INV-INIT-01).
             unsafe {
-                let (ptr, len) = ring.reserve(1).unwrap();
+                let (ptr, len) = ring.reserve(1).expect("ring has room");
                 ptr.write(i);
                 ring.commit(len);
             }
@@ -930,7 +930,7 @@ mod tests {
         // (INV-SW-01) and consumer (INV-SW-02); every reserved slot is
         // written before it is committed (INV-INIT-01).
         unsafe {
-            let (ptr, len) = ring.reserve(4).unwrap();
+            let (ptr, len) = ring.reserve(4).expect("ring has room");
             assert_eq!(len, 2); // Only 2 contiguous slots before wrap
             ptr.write(100);
             ptr.add(1).write(101);
@@ -942,7 +942,7 @@ mod tests {
         // (INV-SW-01) and consumer (INV-SW-02); every reserved slot is
         // written before it is committed (INV-INIT-01).
         unsafe {
-            let (ptr, len) = ring.reserve(2).unwrap();
+            let (ptr, len) = ring.reserve(2).expect("ring has room");
             assert_eq!(len, 2);
             ptr.write(102);
             ptr.add(1).write(103);
@@ -985,7 +985,7 @@ mod tests {
                 // (INV-SW-01) and consumer (INV-SW-02); every reserved slot is
                 // written before it is committed (INV-INIT-01).
                 unsafe {
-                    let (ptr, _) = ring.reserve(1).unwrap();
+                    let (ptr, _) = ring.reserve(1).expect("ring has room");
                     std::ptr::write(ptr, DropTracker(i));
                     ring.commit(1);
                 }
@@ -1056,7 +1056,7 @@ mod tests {
             // (INV-SW-01) and consumer (INV-SW-02); every reserved slot is
             // written before it is committed (INV-INIT-01).
             unsafe {
-                let (ptr, _) = ring.reserve(1).unwrap();
+                let (ptr, _) = ring.reserve(1).expect("ring has room");
                 std::ptr::write(ptr, format!("item_{}", i));
                 ring.commit(1);
             }
