@@ -6,7 +6,7 @@ Audit atomic memory ordering usage across all crate source files for compliance 
 | Publish data to consumer (`tail.store`) | `Release` |
 | Read published data (`tail.load`) | `Acquire` |
 | Store-buffering handshake in `WakeFlag` (`crates/ringmpsc/src/wake.rs`, INV-CH-06) | `fence(SeqCst)` on both sides, and the `fence_seqcst()` it calls in `registry.rs` |
-| Any other pattern | Never `SeqCst` |
+| Any other pattern in library code | Never `SeqCst` (test modules and `tests/` may use it for simple flags and counters) |
 
 Search all `.rs` files under `crates/*/src/` for atomic operations: `.load(`, `.store(`, `.fetch_add(`, `.fetch_sub(`, `.compare_exchange(`, `.compare_exchange_weak(`, `.swap(`, and `fence(`.
 

@@ -261,7 +261,7 @@ let stream = rx.take_until(token.cancelled());
 ├─────────────┤                    ├─────────────┤
 │             │  data_notify       │             │
 │  send() ────┼───────────────────▶│ poll_next() │
-│             │  .notify_one()     │ wakes       │
+│             │  .notify_one() ¹   │ wakes       │
 │             │                    │             │
 │             │  backpressure_     │             │
 │  awaits ◀───┼─────────────────── │ drain()     │
@@ -269,7 +269,7 @@ let stream = rx.take_until(token.cancelled());
 └─────────────┘                    └─────────────┘
 ```
 
-- **data_notify**: Sender → Receiver (item available)
+- **data_notify**: Sender → Receiver (item available). ¹ Not on every send: only if the receiver's wake flag shows it may be parked, or the send's section ended after a close (INV-SINK-03, #49).
 - **backpressure_notify**: Receiver → Sender (space available)
 
 **Shared Ownership via Arc**:

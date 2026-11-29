@@ -281,7 +281,7 @@ producer: commit (Release);  fence(SeqCst);  if flag == 1 { wake }
 consumer: flag = 1;          fence(SeqCst);  recheck rings;  park
 ```
 
-**Enforced by**: `src/wake.rs` (`WakeFlag`). One word on its own cache line, written only by the consumer: 1 (`consumer_will_park`) before it registers its waker and rechecks, 0 (`consumer_is_awake`) when it runs again, each only on a change. Producers only load it (`producer_should_wake`), so it stays shared in their caches and they don't contend. The two `SeqCst` fences fall in one total order: if the producer's is first, the recheck sees the commit; if the consumer's is first, the producer's load sees the flag set, or a later clear, after which the consumer sets it again before it next parks. The flag must be set before the recheck, never after.
+**Enforced by**: `src/wake.rs`. `wake_flag()` returns the shared `WakeFlag` for producers and one `WakeConsumer`, the only writer: not `Clone`, with `&mut self` methods. The flag is one word on its own cache line: 1 (`consumer_will_park`) before the consumer registers its waker and rechecks, 0 (`consumer_is_awake`) whenever it runs, each only on a change. The consumer remembers what it last stored, so it never loads the word to decide. Producers only load it (`producer_should_wake`), so it stays shared in their caches and they don't contend. The two `SeqCst` fences fall in one total order: if the producer's is first, the recheck sees the commit; if the consumer's is first, the producer's load sees the flag set, or a later clear, after which the consumer sets it again before it next parks. The flag must be set before the recheck, never after.
 
 ---
 
@@ -310,7 +310,7 @@ consumer: flag = 1;          fence(SeqCst);  recheck rings;  park
 | INV-CH-01 | Config validation | `config.rs` assertions |
 | INV-CH-02 | Structural (single consumer API) | N/A (structural) |
 | INV-CH-03 | [tests/integration_tests.rs](tests/integration_tests.rs), [tests/miri_stack_overlap_test.rs](tests/miri_stack_overlap_test.rs) (concurrent, under Miri) | `invariants.rs` → `channel.rs`, `stack_channel.rs` |
-| INV-CH-06 | [tests/loom_tests.rs](tests/loom_tests.rs) (`loom_wake_flag_no_lost_wakeup`, `loom_wake_flag_no_lost_wakeup_after_clear`, on the real `WakeFlagImpl`); `ringmpsc-stream` `test_no_lost_wakeup_without_timer` | `invariants.rs` → `wake.rs` (`debug_assert_wake_flag_bit!`) |
+| INV-CH-06 | [tests/loom_tests.rs](tests/loom_tests.rs) (`loom_wake_flag_no_lost_wakeup`, `loom_wake_flag_no_lost_wakeup_after_clear`, on the real `WakeFlagImpl`); `ringmpsc-stream` `test_no_lost_wakeup_without_timer` | `invariants.rs` → `wake.rs` (`debug_assert_wake_flag_owned!`: the word still holds what the consumer last stored, so nothing else wrote it) |
 | INV-CH-05 | [tests/loom_tests.rs](tests/loom_tests.rs) (`loom_gate_section_before_close_is_drained`, on the real gates), `gate.rs` unit tests | `invariants.rs` → `gate.rs` |
 | INV-CH-04 | [tests/loom_tests.rs](tests/loom_tests.rs) (`loom_register_vs_close`, `loom_register_never_exceeds_max`, on the real `Registry`), [tests/close_register_tests.rs](tests/close_register_tests.rs) | `invariants.rs` → `registry.rs` |
 | INV-MEM-04 | `unsafe trait` contract, [tla/RingSPSC.qnt](tla/RingSPSC.qnt) (`allocatorCapacityCorrect`) | N/A (proof obligation on implementor) |

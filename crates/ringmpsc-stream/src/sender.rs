@@ -166,14 +166,11 @@ fn end_send(section: SendSection<'_>, shutdown_state: &ShutdownState, data_notif
     // End the section after the commit: its Release publishes the item
     // to a receiver that sees the gates quiet.
     let closed_meanwhile = section.end();
-    let must_notify = closed_meanwhile || shutdown_state.receiver_may_wait();
-    let mut notified = false;
-    if must_notify {
+    if closed_meanwhile || shutdown_state.receiver_may_wait() {
         data_notify.notify_one();
-        notified = true;
+        // INV-SINK-03: a receiver that may be parked is notified here.
+        debug_assert_data_notified!();
     }
-    // INV-SINK-03: a receiver that may be parked was notified.
-    debug_assert_data_notified!(must_notify, notified);
 }
 
 /// The `Sink` path: commit `pending_item`, or wait for space without losing
@@ -564,7 +561,7 @@ mod sync_tests {
             self.wake_by_ref();
         }
         fn wake_by_ref(self: &std::sync::Arc<Self>) {
-            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.0.store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -602,12 +599,12 @@ mod sync_tests {
             std::pin::Pin::new(&mut rx).poll_next(&mut cx).is_pending(),
             "receiver ended the stream while a send was still committing"
         );
-        woken.0.store(false, Ordering::SeqCst);
+        woken.0.store(false, Ordering::Relaxed);
 
         reservation.commit();
         end_send(section, &tx.shutdown_state, &tx.data_notify);
         assert!(
-            woken.0.load(Ordering::SeqCst),
+            woken.0.load(Ordering::Acquire),
             "a send that ended after the shutdown didn't wake the receiver waiting for quiet"
         );
         assert_eq!(std::pin::Pin::new(&mut rx).poll_next(&mut cx), Poll::Ready(Some(7)));

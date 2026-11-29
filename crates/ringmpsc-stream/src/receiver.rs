@@ -6,7 +6,7 @@ use crate::invariants::{
     debug_assert_recheck_after_register, debug_assert_shutdown_drained,
 };
 use crate::shutdown::{ShutdownHandle, ShutdownSignal, ShutdownState};
-use ringmpsc_rs::Consumer;
+use ringmpsc_rs::{Consumer, WakeConsumer};
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -40,6 +40,8 @@ pin_project! {
         data_notify: Arc<Notify>,
         backpressure_notify: Arc<Notify>,
         shutdown_state: Arc<ShutdownState>,
+        // The only writer of the wake flag senders check (INV-CH-06).
+        wake: WakeConsumer,
         shutdown_rx: Option<oneshot::Receiver<()>>,
         shutdown_handle: Option<ShutdownHandle>,
         config: StreamConfig,
@@ -89,6 +91,7 @@ impl<T: Send + 'static> RingReceiver<T> {
         data_notify: Arc<Notify>,
         backpressure_notify: Arc<Notify>,
         shutdown_state: Arc<ShutdownState>,
+        wake: WakeConsumer,
         config: StreamConfig,
     ) -> Self {
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -103,6 +106,7 @@ impl<T: Send + 'static> RingReceiver<T> {
             data_notify,
             backpressure_notify,
             shutdown_state,
+            wake,
             shutdown_rx: Some(shutdown_rx),
             shutdown_handle: Some(shutdown_handle),
             config: config.clone(),
@@ -179,7 +183,7 @@ impl<T: Send + 'static> Stream for RingReceiver<T> {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut this = self.project();
         // Running now: senders needn't wake this task until it parks again.
-        this.shutdown_state.receiver_is_awake();
+        this.wake.consumer_is_awake();
 
         // If we have buffered items, yield one
         if let Some(item) = this.buffer.pop_front() {
@@ -240,7 +244,7 @@ impl<T: Send + 'static> Stream for RingReceiver<T> {
         // About to park: senders notify from here on. Before the register and
         // the recheck below, so a send either is seen by the recheck or sees
         // this flag and notifies (#49, INV-STREAM-05).
-        this.shutdown_state.receiver_will_wait();
+        this.wake.consumer_will_park();
 
         // Register for data notification, in a wait kept across polls so a
         // later `notify_one()` reaches this task (not just the poll tick).
@@ -281,6 +285,9 @@ impl<T: Send + 'static> Stream for RingReceiver<T> {
                     // INV-STREAM-05: Verify recheck caught items
                     debug_assert_recheck_after_register!(recheck_count);
                     if let Some(item) = this.buffer.pop_front() {
+                        // Not parking after all: clear the flag, so senders
+                        // don't notify while the caller handles this batch.
+                        this.wake.consumer_is_awake();
                         return Poll::Ready(Some(item));
                     }
                 }
@@ -311,6 +318,8 @@ impl<T: Send + 'static> Stream for RingReceiver<T> {
                             // INV-STREAM-03: Verify backpressure signaled
                             debug_assert_backpressure_signaled!(count, true);
                             if let Some(item) = this.buffer.pop_front() {
+                                // Not parking after all (see the recheck).
+                                this.wake.consumer_is_awake();
                                 return Poll::Ready(Some(item));
                             }
                         }

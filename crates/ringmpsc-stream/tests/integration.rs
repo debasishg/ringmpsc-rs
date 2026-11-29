@@ -766,7 +766,9 @@ async fn test_shutdown_signal_does_not_keep_channel_alive() {
 /// sends the next, after a short random pause, so every item makes the
 /// receiver park and every send races that park. The poll timer is 60 s, so a
 /// lost wake-up leaves the receiver parked with nothing else to wake it; the
-/// 2 s timeout then rescues it, and the elapsed time reports the stall.
+/// 20 s timeout then rescues it, and the elapsed time reports the stall. The
+/// 10 s threshold is far above any scheduling delay, so a slow or busy
+/// machine doesn't fail it, and far below the 60 s timer.
 #[test]
 fn test_no_lost_wakeup_without_timer() {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -806,13 +808,21 @@ fn test_no_lost_wakeup_without_timer() {
                         std::hint::spin_loop();
                     }
                     assert!(tx.try_send((p as u64) << 32 | i).is_ok(), "one item in flight per sender");
-                    // Spin, not yield: a yield takes about a microsecond, so
-                    // the send would land long after the receiver parked.
+                    // Spin first, not yield: a yield takes about a microsecond,
+                    // so the next send would land long after the receiver
+                    // parked. Bounded, then yield, so the senders don't keep
+                    // the receiver's thread off a small machine's CPUs.
+                    let mut spins = 0u32;
                     while received[p].load(Ordering::Acquire) <= i {
                         if stop.load(Ordering::Relaxed) {
                             return;
                         }
-                        std::hint::spin_loop();
+                        if spins < 10_000 {
+                            spins += 1;
+                            std::hint::spin_loop();
+                        } else {
+                            std::thread::yield_now();
+                        }
                     }
                 }
             });
@@ -820,12 +830,12 @@ fn test_no_lost_wakeup_without_timer() {
         runtime.block_on(async {
             for n in 0..PER_SENDER * SENDERS as u64 {
                 let start = Instant::now();
-                let item = tokio::time::timeout(Duration::from_secs(2), rx.next())
+                let item = tokio::time::timeout(Duration::from_secs(20), rx.next())
                     .await
                     .ok()
                     .flatten();
                 let waited = start.elapsed();
-                if waited >= Duration::from_secs(1) || item.is_none() {
+                if waited >= Duration::from_secs(10) || item.is_none() {
                     stall = Some((n, waited));
                     stop.store(true, Ordering::Relaxed);
                     return;

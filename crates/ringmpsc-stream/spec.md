@@ -123,7 +123,7 @@ Each `RingSender` owns a unique `Producer`. Cloning is not allowed to preserve t
 successful_send ∧ receiver_may_wait → data_notify.notify_one()
 ```
 After a successful send, the sender notifies the receiver if it may be parked. A receiver can be parked in two places:
-- **Waiting for data.** It sets a wake flag (`ringmpsc_rs::WakeFlag`, ringmpsc INV-CH-06) before it registers on `data_notify` and rechecks the rings (INV-STREAM-05), and clears it at the start of each poll. With a `SeqCst` fence on each side, either that recheck sees the item or the sender sees the flag and notifies, so no wake-up is lost.
+- **Waiting for data.** It sets a wake flag (`ringmpsc_rs::WakeFlag`, ringmpsc INV-CH-06) before it registers on `data_notify` and rechecks the rings (INV-STREAM-05), and clears it whenever it runs: at the start of each poll, and before it returns items its last recheck found. With a `SeqCst` fence on each side, either that recheck sees the item or the sender sees the flag and notifies, so no wake-up is lost.
 - **Ending the stream** (INV-SHUT-04), waiting for open send sections to end. That wait doesn't set the flag, so a sender whose section ends after the close (`SendSection::end` returns `true`) always notifies. Closes are rare, so this costs nothing on the hot path.
 
 Senders don't notify a running receiver because `notify_one()` is a `SeqCst` compare-and-swap on the one `Notify` every sender shares. Calling it on every send made senders contend on that cache line, so four senders were slower in total than one (#49). The flag is on its own cache line, which senders only read while the receiver runs.
@@ -254,7 +254,7 @@ is_terminal(Closed | ShutDown) = true
 | INV-STREAM-06 | Burst pattern tests (verify timer stays alive) | `receiver.rs` → `debug_assert_timer_pending_reached!` (structural) |
 | INV-SINK-01 | try_send preservation tests | `sender.rs` → `debug_assert_item_preserved!` |
 | INV-SINK-02 | Compile-time (no Clone impl) | N/A (compile-time via `!Clone`) |
-| INV-SINK-03 | `test_no_lost_wakeup_without_timer` (60 s poll timer, so only a notify can wake a parked receiver); the wake flag itself: ringmpsc `loom_wake_flag_no_lost_wakeup*` | `sender.rs` → `debug_assert_data_notified!` |
+| INV-SINK-03 | `test_no_lost_wakeup_without_timer` (60 s poll timer, so only a notify can wake a parked receiver), `send_ending_after_shutdown_wakes_the_receiver` (a send ending after `rx.shutdown()`); the wake flag itself: ringmpsc `loom_wake_flag_no_lost_wakeup*` | `sender.rs` → `debug_assert_data_notified!` (structural marker) |
 | INV-CH-01 | Registration tests | `channel.rs` → `debug_assert_explicit_registration!` |
 | INV-CH-02 | Structural | N/A (structural - shared Arc) |
 | INV-CH-03 | Close/shutdown tests (`test_waiting_sender_returns_closed_on_factory_close`, `test_send_after_factory_close_is_closed`) | N/A (behavioral) |
@@ -273,7 +273,7 @@ All runtime invariant checks are in [src/invariants.rs](src/invariants.rs):
 | `debug_assert_recheck_after_register!` | INV-STREAM-05 | Verify post-registration re-drain caught items in race window |
 | `debug_assert_timer_pending_reached!` | INV-STREAM-06 | Structural: placed at Pending branch of timer loop to document waker registration |
 | `debug_assert_item_preserved!` | INV-SINK-01 | Verify item returned on reserve failure |
-| `debug_assert_data_notified!` | INV-SINK-03 | Verify a send notified a receiver that may be parked |
+| `debug_assert_data_notified!` | INV-SINK-03 | Structural: marks the notify in `end_send` (the tests check it) |
 | `debug_assert_explicit_registration!` | INV-CH-01 | Document explicit registration via factory |
 | `debug_assert_shutdown_signaled!` | INV-SHUT-01 | Verify shutdown oneshot sent |
 | `debug_assert_senders_woken!` | INV-SHUT-02 | Verify blocked senders woken on shutdown |

@@ -513,7 +513,8 @@ fn loom_wake_flag_no_lost_wakeup() {
             f.producer_should_wake()
         });
 
-        flag.consumer_will_park();
+        let mut consumer = ringmpsc_rs::WakeConsumerImpl::new();
+        consumer.consumer_will_park(&flag);
         let recheck_saw = tail.load(Ordering::Acquire) == 1;
 
         let woke = producer.join().expect("producer thread");
@@ -536,10 +537,11 @@ fn loom_wake_flag_no_lost_wakeup_after_clear() {
             f.producer_should_wake()
         });
 
-        flag.consumer_will_park();
+        let mut consumer = ringmpsc_rs::WakeConsumerImpl::new();
+        consumer.consumer_will_park(&flag);
         let first = tail.load(Ordering::Acquire) == 1;
-        flag.consumer_is_awake();
-        flag.consumer_will_park();
+        consumer.consumer_is_awake(&flag);
+        consumer.consumer_will_park(&flag);
         let second = tail.load(Ordering::Acquire) == 1;
 
         let woke = producer.join().expect("producer thread");

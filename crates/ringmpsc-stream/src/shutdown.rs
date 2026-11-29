@@ -35,18 +35,20 @@ pub(crate) struct ShutdownState {
     shutdown_initiated: AtomicBool,
     /// Whether the receiver may be parked on `data_notify`, so a sender
     /// wakes it only then (ringmpsc INV-CH-06, #49). Its own cache line,
-    /// written only by the receiver.
-    receiver_wake: WakeFlag,
+    /// written only by the receiver's `WakeConsumer`.
+    receiver_wake: Arc<WakeFlag>,
 }
 
 impl ShutdownState {
     /// State for a channel with up to `max_producers` senders.
-    /// `close_channel` closes the core channel.
+    /// `close_channel` closes the core channel. `receiver_wake` is the
+    /// shared side of the receiver's wake flag (`ringmpsc_rs::wake_flag`).
     pub(crate) fn new(
         max_producers: usize,
         close_channel: Box<dyn Fn() + Send + Sync>,
         data_notify: Arc<Notify>,
         backpressure_notify: Arc<Notify>,
+        receiver_wake: Arc<WakeFlag>,
     ) -> Self {
         Self {
             gates: SendGates::new(max_producers),
@@ -55,7 +57,7 @@ impl ShutdownState {
             backpressure_notify,
             closed: AtomicBool::new(false),
             shutdown_initiated: AtomicBool::new(false),
-            receiver_wake: WakeFlag::new(),
+            receiver_wake,
         }
     }
 
@@ -87,21 +89,6 @@ impl ShutdownState {
     #[inline]
     pub(crate) fn receiver_may_wait(&self) -> bool {
         self.receiver_wake.producer_should_wake()
-    }
-
-    /// Receiver side, before it registers on `data_notify` and rechecks the
-    /// rings (INV-STREAM-05): from here on, senders notify. Never after the
-    /// recheck.
-    #[inline]
-    pub(crate) fn receiver_will_wait(&self) {
-        self.receiver_wake.consumer_will_park();
-    }
-
-    /// Receiver side, at the start of each poll: senders may skip the notify
-    /// until it calls `receiver_will_wait` again.
-    #[inline]
-    pub(crate) fn receiver_is_awake(&self) {
-        self.receiver_wake.consumer_is_awake();
     }
 
     /// Returns `true` once `close` has run.
@@ -266,6 +253,7 @@ mod tests {
             }),
             Arc::new(Notify::new()),
             Arc::new(Notify::new()),
+            ringmpsc_rs::wake_flag().0,
         ));
         me.set(Arc::downgrade(&state)).expect("set once");
         (state, marked_before_channel_close)
