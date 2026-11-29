@@ -387,9 +387,41 @@ impl<T, const N: usize> StackRing<T, N> {
     /// ```
     #[inline]
     pub unsafe fn reserve(&self, n: usize) -> Option<(*mut T, usize)> {
-        if n == 0 || n > N || self.is_closed() {
+        // SAFETY: forwarded from this function's own contract (INV-SW-01).
+        unsafe { self.reserve_impl(n, false) }
+    }
+
+    /// Reserve up to `n` slots: as many as are free, at most `n` and `N`.
+    /// Returns `None` only if no slot is free, `n` is 0, or the ring is
+    /// closed. The window may also stop at the end of the buffer
+    /// (INV-RES-01). Batch `send` uses this, so a batch larger than the free
+    /// space sends what fits (#50).
+    ///
+    /// # Safety
+    ///
+    /// Same as [`reserve`](Self::reserve): the caller must follow the
+    /// [producer contract](StackRing#producer-contract).
+    #[inline]
+    pub(crate) unsafe fn reserve_up_to(&self, n: usize) -> Option<(*mut T, usize)> {
+        // SAFETY: forwarded from this function's own contract (INV-SW-01).
+        unsafe { self.reserve_impl(n, true) }
+    }
+
+    /// The body of `reserve` (`partial = false`: all `n` slots or `None`)
+    /// and `reserve_up_to` (`partial = true`: up to `n`). Either way it never
+    /// asks for more than `free_space` reports, against the cached head or
+    /// the refreshed one, which `make_reservation`'s safety argument needs.
+    ///
+    /// # Safety
+    ///
+    /// Same as [`reserve`](Self::reserve).
+    #[inline]
+    unsafe fn reserve_impl(&self, n: usize, partial: bool) -> Option<(*mut T, usize)> {
+        if n == 0 || (!partial && n > N) || self.is_closed() {
             return None;
         }
+        // A partial reservation never needs more than the whole buffer.
+        let n = if n > N { N } else { n };
 
         let tail = self.tail.load(Ordering::Relaxed);
 
@@ -413,12 +445,15 @@ impl<T, const N: usize> StackRing<T, N> {
         *self.cached_head.get() = head;
 
         let space = crate::window::free_space(tail, head, N);
-
-        if space < n {
+        let take = if space >= n {
+            n
+        } else if partial && space > 0 {
+            space
+        } else {
             return None;
-        }
+        };
 
-        Some(self.make_reservation(tail, n))
+        Some(self.make_reservation(tail, take))
     }
 
     /// Internal: Create reservation pointer and contiguous length.
@@ -427,8 +462,9 @@ impl<T, const N: usize> StackRing<T, N> {
         // Contiguous slots available before wrap-around. [idx, idx+contiguous)
         // is within the buffer and disjoint from the consumer's [head, tail)
         // (INV-MEM-02, INV-SEQ-01, and INV-ORD-03 with INV-SEQ-03 for
-        // `head ≤ tail` without wrap). `reserve` sizes `n` against the cached
-        // head, which is conservative because `cached_head ≤ head` and
+        // `head ≤ tail` without wrap). `reserve_impl` never asks for more than
+        // `free_space` against the cached or refreshed head. The cached one is
+        // conservative because `cached_head ≤ head` and
         // `tail - cached_head ≤ N` (INV-SEQ-04).
         // [lean: write_window_spec, reservation_disjoint, free_space_stale_conservative]
         let (idx, contiguous) = crate::window::write_window(tail, n, N);

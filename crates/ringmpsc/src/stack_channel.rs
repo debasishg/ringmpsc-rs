@@ -676,9 +676,10 @@ impl<T, const N: usize, const P: usize> StackProducer<'_, T, N, P> {
         }
     }
 
-    /// Batch send items. Returns number sent.
-    ///
-    /// May send fewer items than provided if the ring fills up.
+    /// Batch send: copies as many of `items` as fit now, in order, and
+    /// returns how many. It doesn't wait for space, so it may send fewer than
+    /// `items.len()` (0 if the ring is full or closed); send the rest later.
+    /// A batch larger than the ring's capacity sends up to the free space.
     #[inline]
     pub fn send(&self, items: &[T]) -> usize
     where
@@ -692,14 +693,18 @@ impl<T, const N: usize, const P: usize> StackProducer<'_, T, N, P> {
             // bounds. All `to_copy` slots are written before `commit(to_copy)`
             // publishes them (INV-INIT-01). `T: Copy`, so the copy can't
             // double-drop.
+            //
+            // `reserve_up_to`, not `reserve`: it takes what is free instead of
+            // failing when the rest of the batch doesn't fit (#50). The next
+            // pass picks up the slots after the end of the buffer.
             unsafe {
-                if let Some((ptr, len)) = self.reserve(items.len() - sent) {
+                if let Some((ptr, len)) = self.channel.rings[self.id].reserve_up_to(items.len() - sent) {
                     let to_copy = len.min(items.len() - sent);
                     std::ptr::copy_nonoverlapping(items.as_ptr().add(sent), ptr, to_copy);
                     self.commit(to_copy);
                     sent += to_copy;
                 } else {
-                    break; // Ring full
+                    break; // full or closed
                 }
             }
         }
@@ -905,5 +910,67 @@ mod tests {
         assert!(channel.get_ring(0).is_some());
         assert!(channel.get_ring(3).is_some());
         assert!(channel.get_ring(4).is_none()); // Out of bounds
+    }
+
+    // #50: a batch send sends what fits, not all-or-nothing. 16-slot rings.
+
+    fn drain(ch: &StackChannel<u64, 16, 1>) -> Vec<u64> {
+        let mut out = Vec::new();
+        ch.consumer().expect("no other consumer exists").consume_all(|v| out.push(*v));
+        out
+    }
+
+    #[test]
+    fn send_larger_than_capacity_fills_the_ring() {
+        let ch: StackChannel<u64, 16, 1> = StackChannel::new();
+        let p = ch.register().expect("register producer");
+        let items: Vec<u64> = (0..20).collect();
+        assert_eq!(p.send(&items), 16, "sends up to the capacity");
+        assert_eq!(drain(&ch), (0..16).collect::<Vec<u64>>());
+        assert_eq!(p.send(&items[16..]), 4, "the rest goes on the next call");
+        assert_eq!(drain(&ch), (16..20).collect::<Vec<u64>>());
+    }
+
+    #[test]
+    fn send_into_partly_full_ring_sends_what_fits() {
+        let ch: StackChannel<u64, 16, 1> = StackChannel::new();
+        let p = ch.register().expect("register producer");
+        assert_eq!(p.send(&(0..10).collect::<Vec<u64>>()), 10);
+        assert_eq!(p.send(&(10..20).collect::<Vec<u64>>()), 6, "6 of 16 slots are free");
+        assert_eq!(p.send(&[99]), 0, "a full ring sends nothing");
+        assert_eq!(drain(&ch), (0..16).collect::<Vec<u64>>());
+    }
+
+    #[test]
+    fn send_across_the_end_of_the_buffer_sends_the_whole_batch() {
+        let ch: StackChannel<u64, 16, 1> = StackChannel::new();
+        let p = ch.register().expect("register producer");
+        assert_eq!(p.send(&[0; 12]), 12);
+        assert_eq!(drain(&ch).len(), 12);
+        let items: Vec<u64> = (100..110).collect();
+        assert_eq!(p.send(&items), 10, "continues from the start of the buffer");
+        assert_eq!(drain(&ch), items);
+    }
+
+    #[test]
+    fn send_on_closed_ring_sends_nothing() {
+        let ch: StackChannel<u64, 16, 1> = StackChannel::new();
+        let p = ch.register().expect("register producer");
+        p.close();
+        assert_eq!(p.send(&[1, 2, 3]), 0);
+    }
+
+    #[test]
+    fn reserve_is_still_all_or_nothing() {
+        let ch: StackChannel<u64, 16, 1> = StackChannel::new();
+        let p = ch.register().expect("register producer");
+        assert_eq!(p.send(&[0; 10]), 10);
+        // Safety: single thread, so `p` is the ring's only producer
+        // (INV-CH-01); no slot is written or committed.
+        unsafe {
+            assert!(p.reserve(7).is_none(), "6 free: reserve(7) must not shrink to fit");
+            assert!(p.reserve(17).is_none(), "more than the capacity");
+            assert_eq!(p.reserve(6).expect("6 slots are free").1, 6);
+        }
     }
 }

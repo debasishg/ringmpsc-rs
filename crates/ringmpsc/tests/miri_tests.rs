@@ -506,3 +506,45 @@ fn miri_stack_channel_send_copies_whole_window() {
     consumer.consume_all(|v| seen.push(*v));
     assert_eq!(seen, (1..=11).collect::<Vec<u64>>());
 }
+
+/// #50: a batch larger than the free space sends what fits, across the end
+/// of the buffer, on both rings. Miri checks every slot the copy writes is
+/// inside a reserved window and every slot read was written.
+#[test]
+fn miri_heap_send_larger_than_free_space_across_the_wrap() {
+    use ringmpsc_rs::{Channel, Config};
+    let channel = Channel::<u64>::new(Config::new(3, 1, false)); // 8 slots
+    let producer = channel.register().expect("a producer slot is free");
+    let mut consumer = channel.consumer().expect("first consumer");
+    let mut seen = Vec::new();
+
+    assert_eq!(producer.send(&[1, 2, 3, 4, 5, 6]), 6);
+    consumer.consume_all(|v| seen.push(*v));
+    // 8 free, 2 before the end of the buffer, 12 asked for: sends 8.
+    let items: Vec<u64> = (7..=18).collect();
+    assert_eq!(producer.send(&items), 8);
+    consumer.consume_all(|v| seen.push(*v));
+    assert_eq!(producer.send(&items[8..]), 4);
+    consumer.consume_all(|v| seen.push(*v));
+    assert_eq!(seen, (1..=18).collect::<Vec<u64>>());
+}
+
+/// #50 on the stack ring; see `miri_heap_send_larger_than_free_space_across_the_wrap`.
+#[cfg(feature = "stack-ring")]
+#[test]
+fn miri_stack_send_larger_than_free_space_across_the_wrap() {
+    use ringmpsc_rs::StackChannel;
+    let channel: StackChannel<u64, 8, 1> = StackChannel::new();
+    let producer = channel.register().expect("a producer slot is free");
+    let mut consumer = channel.consumer().expect("first consumer");
+    let mut seen = Vec::new();
+
+    assert_eq!(producer.send(&[1, 2, 3, 4, 5, 6]), 6);
+    consumer.consume_all(|v| seen.push(*v));
+    let items: Vec<u64> = (7..=18).collect();
+    assert_eq!(producer.send(&items), 8);
+    consumer.consume_all(|v| seen.push(*v));
+    assert_eq!(producer.send(&items[8..]), 4);
+    consumer.consume_all(|v| seen.push(*v));
+    assert_eq!(seen, (1..=18).collect::<Vec<u64>>());
+}
