@@ -760,3 +760,82 @@ async fn test_shutdown_signal_does_not_keep_channel_alive() {
     assert_eq!(DROPS.load(Ordering::SeqCst), 1, "the queued item is freed with the channel");
     signal.shutdown(); // nothing left to close; must not panic
 }
+
+/// No lost wake-up when senders skip `notify_one()` while the receiver runs
+/// (#49). Each sender waits for its previous item to be received before it
+/// sends the next, after a short random pause, so every item makes the
+/// receiver park and every send races that park. The poll timer is 60 s, so a
+/// lost wake-up leaves the receiver parked with nothing else to wake it; the
+/// 2 s timeout then rescues it, and the elapsed time reports the stall.
+#[test]
+fn test_no_lost_wakeup_without_timer() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Instant;
+
+    const SENDERS: usize = 2;
+    const PER_SENDER: u64 = 100_000;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("runtime");
+    let stream_config = StreamConfig::default().with_poll_interval(Duration::from_secs(60));
+    let (factory, mut rx) = {
+        let _ctx = runtime.enter();
+        channel_with_stream_config::<u64>(Config::new(12, SENDERS, false), stream_config)
+    };
+    // received[p]: items from sender p the receiver has taken so far.
+    let received: Vec<AtomicU64> = (0..SENDERS).map(|_| AtomicU64::new(0)).collect();
+    // Set when the receiver stops early, so the senders don't wait forever.
+    let stop = AtomicBool::new(false);
+    let mut stall = None;
+
+    std::thread::scope(|s| {
+        for p in 0..SENDERS {
+            let mut tx = factory.register().expect("sender");
+            let (received, stop) = (&received, &stop);
+            s.spawn(move || {
+                let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ (p as u64 + 1);
+                for i in 0..PER_SENDER {
+                    // xorshift: a pause of 0..512 spins moves the send across
+                    // the receiver's few-hundred-ns window from its last
+                    // receive to its park.
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    for _ in 0..(rng % 512) {
+                        std::hint::spin_loop();
+                    }
+                    assert!(tx.try_send((p as u64) << 32 | i).is_ok(), "one item in flight per sender");
+                    // Spin, not yield: a yield takes about a microsecond, so
+                    // the send would land long after the receiver parked.
+                    while received[p].load(Ordering::Acquire) <= i {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        std::hint::spin_loop();
+                    }
+                }
+            });
+        }
+        runtime.block_on(async {
+            for n in 0..PER_SENDER * SENDERS as u64 {
+                let start = Instant::now();
+                let item = tokio::time::timeout(Duration::from_secs(2), rx.next())
+                    .await
+                    .ok()
+                    .flatten();
+                let waited = start.elapsed();
+                if waited >= Duration::from_secs(1) || item.is_none() {
+                    stall = Some((n, waited));
+                    stop.store(true, Ordering::Relaxed);
+                    return;
+                }
+                let item = item.expect("checked above");
+                received[(item >> 32) as usize].fetch_add(1, Ordering::Release);
+            }
+        });
+    });
+    if let Some((n, waited)) = stall {
+        panic!("item {n}: receiver parked {waited:?} with an item ready: lost wake-up");
+    }
+}

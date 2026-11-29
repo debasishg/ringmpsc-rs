@@ -177,6 +177,8 @@ impl<T: Send + 'static> Stream for RingReceiver<T> {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut this = self.project();
+        // Running now: senders needn't wake this task until it parks again.
+        this.shutdown_state.receiver_is_awake();
 
         // If we have buffered items, yield one
         if let Some(item) = this.buffer.pop_front() {
@@ -233,6 +235,11 @@ impl<T: Send + 'static> Stream for RingReceiver<T> {
         if let Some(item) = this.buffer.pop_front() {
             return Poll::Ready(Some(item));
         }
+
+        // About to park: senders notify from here on. Before the register and
+        // the recheck below, so a send either is seen by the recheck or sees
+        // this flag and notifies (#49, INV-STREAM-05).
+        this.shutdown_state.receiver_will_wait();
 
         // Register for data notification, in a wait kept across polls so a
         // later `notify_one()` reaches this task (not just the poll tick).

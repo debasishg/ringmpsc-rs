@@ -123,16 +123,16 @@ macro_rules! debug_assert_item_preserved {
 // INV-SINK-03: Data Arrival Notification
 // =============================================================================
 
-/// Assert that data arrival was notified after successful send.
+/// Assert that a successful send notified a receiver that may be parked.
 ///
-/// **Invariant**: `successful_send → data_notify.notify_one()`
+/// **Invariant**: `successful_send ∧ receiver_may_wait → data_notify.notify_one()`
 ///
-/// Used in: `RingSender::try_send()`, `RingSender::send()`, Sink impl
+/// Used in: `push_one()` (`sender.rs`), which every send path goes through
 macro_rules! debug_assert_data_notified {
-    ($send_success:expr, $notified:expr) => {
+    ($receiver_may_wait:expr, $notified:expr) => {
         debug_assert!(
-            !$send_success || $notified,
-            "INV-SINK-03 violated: send succeeded but data_notify was not called"
+            !$receiver_may_wait || $notified,
+            "INV-SINK-03 violated: the receiver may be parked but data_notify was not called"
         )
     };
 }

@@ -49,6 +49,7 @@ mod gate;
 mod invariants;
 mod metrics;
 mod registry;
+mod wake;
 mod reservation;
 mod ring;
 mod window;
@@ -74,6 +75,7 @@ pub use metrics::{Metrics, MetricsSnapshot};
 pub use reservation::{CommitError, Reservation};
 pub use ring::Ring;
 pub use gate::{SendGates, SendSection};
+pub use wake::WakeFlag;
 
 /// The registration/close word, exported only for the loom tests so they run
 /// the real code (`tests/loom_tests.rs`). Not part of the public API.
@@ -84,6 +86,10 @@ pub use registry::{AtomicWord, ClaimError, Registry};
 #[cfg(feature = "loom")]
 #[doc(hidden)]
 pub use gate::{GatesImpl, SectionImpl};
+/// The wake flag over any atomic word, for the loom tests. Not public API.
+#[cfg(feature = "loom")]
+#[doc(hidden)]
+pub use wake::WakeFlagImpl;
 
 #[cfg(feature = "stack-ring")]
 pub use stack_ring::{StackRing, StackRing4K, StackRing8K, StackRing16K, StackRing64K};

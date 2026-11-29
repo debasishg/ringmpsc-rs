@@ -72,7 +72,8 @@ lost-wakeup race. Pure interval polling adds latency.
 │                                                                 │
 │   Event-Driven Path (fast)                                      │
 │   ┌─────────────────────────────────────────────────────────┐   │
-│   │ Sender: data_notify.notify_one()                        │   │
+│   │ Sender: if receiver may be parked (wake flag, #49):      │   │
+│   │           data_notify.notify_one()                       │   │
 │   │           │                                             │   │
 │   │           ▼                                             │   │
 │   │ Receiver: data_notify.notified()                        │   │
@@ -81,7 +82,7 @@ lost-wakeup race. Pure interval polling adds latency.
 │                                                                 │
 │   + Register-Then-Recheck (closes race window)                  │
 │   ┌─────────────────────────────────────────────────────────┐   │
-│   │ 1. Drain ring → empty                                   │   │
+│   │ 1. Drain ring → empty; set wake flag + SeqCst fence     │   │
 │   │ 2. Register waker: notified().poll(cx) → Pending         │   │
 │   │ 3. Re-drain ring (catches items pushed in 1→2 gap)       │   │
 │   │    └─ If items found → return Ready (no lost wakeup)     │   │

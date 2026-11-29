@@ -133,9 +133,15 @@ fn push_one<T>(
         // to a receiver that sees the gates quiet. The notify below also
         // wakes a receiver waiting for that.
         let _ = section.end();
-        data_notify.notify_one();
-        // INV-SINK-03: Verify data notification sent
-        debug_assert_data_notified!(true, true);
+        // Only if the receiver may be parked: notify_one() is a SeqCst CAS on
+        // the one Notify every sender shares, so calling it on every send
+        // made senders contend (#49). Running, the receiver drains anyway.
+        let may_wait = shutdown_state.receiver_may_wait();
+        if may_wait {
+            data_notify.notify_one();
+        }
+        // INV-SINK-03: a receiver that may be parked was notified
+        debug_assert_data_notified!(may_wait, may_wait);
         return Push::Sent;
     }
     if section.end() {

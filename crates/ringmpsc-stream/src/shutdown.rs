@@ -1,7 +1,7 @@
 //! Shutdown utilities for graceful termination.
 
 use crate::invariants::{debug_assert_senders_woken, debug_assert_shutdown_signaled};
-use ringmpsc_rs::{SendGates, SendSection};
+use ringmpsc_rs::{SendGates, SendSection, WakeFlag};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{oneshot, Notify};
@@ -33,6 +33,10 @@ pub(crate) struct ShutdownState {
     closed: AtomicBool,
     /// Flag indicating shutdown has been initiated.
     shutdown_initiated: AtomicBool,
+    /// Whether the receiver may be parked on `data_notify`, so a sender
+    /// wakes it only then (ringmpsc INV-CH-06, #49). Its own cache line,
+    /// written only by the receiver.
+    receiver_wake: WakeFlag,
 }
 
 impl ShutdownState {
@@ -51,6 +55,7 @@ impl ShutdownState {
             backpressure_notify,
             closed: AtomicBool::new(false),
             shutdown_initiated: AtomicBool::new(false),
+            receiver_wake: WakeFlag::new(),
         }
     }
 
@@ -74,6 +79,29 @@ impl ShutdownState {
         // waiting for space so they return `Closed`.
         self.data_notify.notify_one();
         self.backpressure_notify.notify_waiters();
+    }
+
+    /// Sender side, after a commit: `true` if the receiver may be parked, so
+    /// the sender must call `data_notify.notify_one()` (INV-SINK-03). Skipping
+    /// it otherwise keeps senders off the `Notify`'s shared word (#49).
+    #[inline]
+    pub(crate) fn receiver_may_wait(&self) -> bool {
+        self.receiver_wake.producer_should_wake()
+    }
+
+    /// Receiver side, before it registers on `data_notify` and rechecks the
+    /// rings (INV-STREAM-05): from here on, senders notify. Never after the
+    /// recheck.
+    #[inline]
+    pub(crate) fn receiver_will_wait(&self) {
+        self.receiver_wake.consumer_will_park();
+    }
+
+    /// Receiver side, at the start of each poll: senders may skip the notify
+    /// until it calls `receiver_will_wait` again.
+    #[inline]
+    pub(crate) fn receiver_is_awake(&self) {
+        self.receiver_wake.consumer_is_awake();
     }
 
     /// Returns `true` once `close` has run.
