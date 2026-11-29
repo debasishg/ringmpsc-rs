@@ -52,6 +52,29 @@ macro_rules! debug_assert_cached_head_bound {
     };
 }
 
+/// Assert that the producer's cached head lags the real head.
+///
+/// **Invariant**: `cached_head ≤ head` (INV-SEQ-04). The cache is only ever
+/// set to a value loaded from `head`, and `head` only moves forward
+/// (INV-SEQ-02), so a stale copy is a lower bound. This is the `hlag`
+/// premise of the Lean theorem `free_space_stale_conservative`.
+///
+/// `$head` is only evaluated in debug builds, so passing a load of the
+/// consumer's `head` costs nothing in release. A `Relaxed` load is enough:
+/// read-read coherence means it sees a value no older than the one the
+/// cache was refreshed from.
+///
+/// Used in: the `reserve` fast path of `Ring` and `StackRing`
+macro_rules! debug_assert_cached_head_lags {
+    ($cached_head:expr, $head:expr) => {
+        debug_assert!(
+            $cached_head <= $head,
+            "INV-SEQ-04 violated: cached_head {} is ahead of head",
+            $cached_head
+        )
+    };
+}
+
 /// Assert that advancing head by `n` does not move it past tail.
 ///
 /// **Invariant**: `n ≤ tail - head`, so `head ≤ tail` after the advance
@@ -333,6 +356,7 @@ macro_rules! debug_assert_slot_in_bounds {
 
 pub(crate) use debug_assert_bounded_count;
 pub(crate) use debug_assert_cached_head_bound;
+pub(crate) use debug_assert_cached_head_lags;
 #[allow(unused_imports)]
 pub(crate) use debug_assert_fifo_count;
 pub(crate) use assert_head_not_past_tail;

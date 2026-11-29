@@ -396,6 +396,7 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         // INV-SEQ-04: the premise that makes a stale cached_head safe to use
         // [lean: free_space_stale_conservative].
         crate::invariants::debug_assert_cached_head_bound!(tail, cached_head, self.capacity());
+        crate::invariants::debug_assert_cached_head_lags!(cached_head, self.head.load(Ordering::Relaxed));
         let space = crate::window::free_space(tail, cached_head, self.capacity());
 
         if space >= n {
@@ -454,8 +455,10 @@ impl<T, A: BufferAllocator> Ring<T, A> {
 
         // SAFETY: Buffer access is safe because:
         // 1. [idx, idx+contiguous) is within the buffer and disjoint from the
-        //    consumer's [head, tail) (INV-MEM-02, INV-SEQ-01). `reserve` sizes `n`
-        //    against the cached head, which is conservative.
+        //    consumer's [head, tail) (INV-MEM-02, INV-SEQ-01, and INV-ORD-03 with
+        //    INV-SEQ-03 for `head ≤ tail` without wrap). `reserve` sizes `n`
+        //    against the cached head, which is conservative because
+        //    `cached_head ≤ head` and `tail - cached_head ≤ capacity` (INV-SEQ-04).
         //    [lean: write_window_spec, reservation_disjoint, free_space_stale_conservative]
         // 2. These slots are not being read by consumer (they're beyond current tail)
         // 3. Only the producer writes to slots between tail and tail+n

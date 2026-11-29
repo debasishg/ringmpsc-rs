@@ -110,12 +110,16 @@ if [[ -z "$cited" ]]; then
     exit 1
 fi
 status=0
-for thm in $cited; do
+# Compare names literally (no regex, no globbing), so a citation like
+# `[lean: .*]` cannot match every theorem.
+while IFS= read -r thm; do
+    [[ -z "$thm" ]] && continue
     # Match the full name or its last component (citations omit the namespace).
-    if ! grep -qxE "(.*\.)?${thm//./\\.}" <<< "$theorems"; then
+    if ! awk -v t="$thm" '{ n = split($0, p, "."); if ($0 == t || p[n] == t) { found = 1; exit } }
+                          END { exit !found }' <<< "$theorems"; then
         echo "error: src/ cites [lean: $thm], but no audited theorem has that name"; status=1
     fi
-done
+done <<< "$cited"
 [[ $status -eq 0 ]] || exit 1
 echo "    $(echo "$cited" | wc -w | tr -d ' ') cited theorems found"
 echo "==> all window theorems proved"

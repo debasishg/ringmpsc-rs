@@ -39,3 +39,12 @@ jobs:
 
       - name: test ringmpsc with stack-ring
         run: cargo test -p ringmpsc-rs --features stack-ring --release
+
+      # `--release` compiles `debug_assert!` out, so the INV-* checks in
+      # invariants.rs would never run in CI. This keeps the optimized codegen
+      # the lock-free code needs and turns the assertions back on.
+      - name: test ringmpsc with debug assertions
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
+          CARGO_TARGET_DIR: target/debug-assertions
+        run: cargo test -p ringmpsc-rs --features stack-ring --release

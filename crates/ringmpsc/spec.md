@@ -85,11 +85,15 @@ Using u64 sequences instead of wrapped indices prevents ABA problem. At 10 billi
 
 ### INV-SEQ-04: Producer Cache Bound
 ```
-0 ≤ (tail - cached_head) ≤ capacity
+cached_head ≤ head    and    0 ≤ (tail - cached_head) ≤ capacity
 ```
-The producer's cached copy of `head` lags the real `head`, but `tail` never runs more than `capacity` past it. It holds because the producer only reserves within `free_space(tail, cached_head)`, so it never commits past `cached_head + capacity`; and each refresh sets `cached_head` to the real `head`, where INV-SEQ-01 gives the same bound.
+The producer's cached copy of `head` lags the real `head`, but `tail` never runs more than `capacity` past it. The lag holds because the cache is only ever set to a value loaded from `head`, which only moves forward (INV-SEQ-02). The bound holds because the producer only reserves within `free_space(tail, cached_head)`, so it never commits past `cached_head + capacity`; and each refresh sets `cached_head` to the real `head`, where INV-SEQ-01 gives the same bound.
 
-**Verified by**: `debug_assert_cached_head_bound!` in the `reserve` fast path of `Ring` and `StackRing`. Being a `debug_assert!`, it runs only in debug builds: the unit tests and Miri, not the `--release` stress tests. It is the `hstale` premise of the Lean theorem `free_space_stale_conservative`, which shows that a stale `cached_head` never reports more free space than the real `head`.
+These are the `hlag` and `hstale` premises of the Lean theorem `free_space_stale_conservative`, which shows that a stale `cached_head` never reports more free space than the real `head`.
+
+**Verified by**:
+- Quint: `cachesLag` (the lag) and `cacheBound` (the bound), both part of `safetyInvariant` in `tla/RingSPSC.qnt`. Verus's `caches_lag` covers the lag only.
+- `debug_assert_cached_head_lags!` and `debug_assert_cached_head_bound!` in the `reserve` fast path of `Ring` and `StackRing`. They are `debug_assert!`s, so a plain `--release` build compiles them out. CI's `test ringmpsc with debug assertions` step runs the ringmpsc tests optimized but with `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true`, so they are checked on every push; Miri runs them too.
 
 ## 3. Memory Initialization Invariants
 

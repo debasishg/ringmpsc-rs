@@ -386,7 +386,7 @@ The new column is the only entry that says **production, all inputs**.
 
 1. **Toolchains.** ~~Can Charon's nightly pin coexist with the Verus pin (Rust 1.99.1)?~~ Yes: Charon runs on its own nightly with its own target directory, and `crates/ringmpsc/lean/` is a standalone Lake project outside the Cargo workspace.
 2. **Aeneas and `u64 → usize` casts.** ~~Should the theorems assume a 64-bit `usize`?~~ Resolved: Aeneas leaves the width abstract, and the theorems hold for both 32-bit and 64-bit.
-3. **CI cost.** ~~Should it run on every PR, or only on changes to `ring.rs`, `stack_ring.rs`, `reservation.rs` or `window.rs`?~~ Resolved: `.github/workflows/lean.yml` runs on changes under `crates/ringmpsc/src/**`, `crates/ringmpsc/lean/**` and the workflow itself (section 4), and is not a required check.
+3. **CI cost.** ~~Should it run on every PR, or only on changes to `ring.rs`, `stack_ring.rs`, `reservation.rs` or `window.rs`?~~ Resolved: `.github/workflows/lean.yml` runs on changes under `crates/ringmpsc/src/**` and `crates/ringmpsc/lean/**`, to `crates/ringmpsc/Cargo.toml`, the workspace `Cargo.toml` and `Cargo.lock`, and to the workflow itself (section 4), and is not a required check.
 4. **The verified ring.** If phase 7 (#26) replaces production with `verus/ringmpsc-verified`, most of this proposal's reason to exist goes away. Decide #26 first.
 
 ## References

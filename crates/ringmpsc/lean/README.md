@@ -29,7 +29,7 @@ Every `_spec` theorem also proves the function **cannot panic**: Aeneas models o
 
 **No `u64` wrap-around.** The theorems use real `u64` arithmetic but do not cover sequence numbers wrapping past `u64::MAX`. `read_window` compares `tail <= head` without wrapping, so after a wrap it would report the ring as empty, and `reservation_disjoint` assumes `head ≤ tail`. INV-SEQ-03 rules wrap out (about 584 years at 10⁹ messages per second).
 
-**Assumed, not proved here.** Premises named after `spec.md` invariants (INV-SEQ-01, INV-SEQ-03, INV-SEQ-04, INV-ORD-03, INV-MEM-02) are maintained by the ring protocol and covered by Verus, Quint and MBT. INV-SEQ-04 (`tail - cached_head ≤ cap`) is the `hstale` premise of `free_space_stale_conservative`; `debug_assert_cached_head_bound!` checks it in the `reserve` fast path. Memory orderings are covered by loom and Miri.
+**Assumed, not proved here.** Premises named after `spec.md` invariants (INV-SEQ-01, INV-SEQ-03, INV-SEQ-04, INV-ORD-03, INV-MEM-02) are maintained by the ring protocol. INV-SEQ-01, INV-SEQ-03, INV-ORD-03 and INV-MEM-02 are covered by Verus, Quint and MBT. INV-SEQ-04 (`cached_head ≤ head` and `tail - cached_head ≤ cap`) gives the `hlag` and `hstale` premises of `free_space_stale_conservative`; Quint checks it (`cachesLag`, `cacheBound`), and `debug_assert_cached_head_lags!` and `debug_assert_cached_head_bound!` check it in the `reserve` fast path, which CI runs with debug assertions on. Memory orderings are covered by loom and Miri.
 
 ## Citations
 
@@ -58,8 +58,10 @@ tar xzf aeneas-macos-aarch64.tar.gz
 # Charon's Rust toolchain (see ~/tools/aeneas/rust-toolchain)
 rustup toolchain install nightly-2026-09-17 -c rustc-dev -c llvm-tools -c rust-src -c miri
 
-# Lean dependencies: Aeneas library and the Mathlib cache (several GB, first time only)
-cd crates/ringmpsc/lean && lake update
+# Lean dependencies at the versions pinned in lake-manifest.json, plus the
+# Mathlib cache (several GB, first time only). Don't run `lake update` here:
+# it re-resolves dependencies and rewrites the pinned manifest.
+cd crates/ringmpsc/lean && lake exe cache get
 ```
 
 Set `AENEAS_DIR` if the release is unpacked somewhere other than `~/tools/aeneas`. Charon builds into `target/charon` so its nightly artifacts don't mix with normal builds.
