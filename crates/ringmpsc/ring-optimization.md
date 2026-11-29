@@ -436,7 +436,7 @@ In `StackRing`, `buffer[idx]` compiles to `base + idx * sizeof(T)` — a single 
 
 **`UnsafeCell` granularity difference:** `Ring<T>` wraps the entire buffer in a single `UnsafeCell<A::Buffer<T>>`, which tells the compiler "this whole object may be aliased". `StackRing<T, N>` uses per-element `UnsafeCell<MaybeUninit<T>>`, which gives the compiler finer-grained aliasing information — it knows each element is independently aliased rather than the entire buffer as a unit. In principle this enables better alias analysis; in practice both produce equivalent code because the `unsafe` accesses are already at element granularity.
 
-**Measured impact:** 2–3× faster than heap `Ring<T>` in benchmarks (50+ billion msg/s vs. 9 billion msg/s).
+**Measured impact:** when the two rings were benchmarked with the same per-slot write loop, `StackRing` was 2.1× faster than heap `Ring<T>` for SPSC on an M1 (6.38 vs 2.98 Gelem/s, `a2affaf`). The heap benchmark cases have since switched to `Reservation::extend`, which the compiler vectorizes, while the stack cases still write slot by slot, so the current `stack_vs_heap` numbers show heap ahead. See the README's Stack vs Heap table. The figure this section used to give, 50+ vs 9 billion msg/s, came with the document (`7007f8e`) and doesn't say which benchmark produced it.
 
 ### 8.2 Compile-Time Capacity Validation
 

@@ -34,4 +34,11 @@ Reference numbers from the project README (Apple M1 MacBook Air: `throughput` an
 | `stack_vs_heap` `mpsc_throughput/stack_channel_4P` | ~5.78 Gelem/s |
 | `allocator` `mpsc_allocator/heap_4P` | ~2.83 Gelem/s |
 
-These are only meaningful on a similar machine. On another chip, say which one and compare against that machine's own earlier runs instead. Flag any result more than 20% below the reference as a potential regression. The `stack_vs_heap` stack rows vary by up to ±5% between runs on M1, so confirm a drop with a second run before flagging it.
+These are only meaningful on a similar machine. On another chip, say which one and compare against that machine's own earlier runs instead. Flag any result more than 20% below the reference as a potential regression.
+
+Noise between runs on M1, from repeated runs:
+- `stack_vs_heap` SPSC and MPSC 2P/4P rows, heap and stack: up to ±5%.
+- `stack_vs_heap` 8P rows: about 1% (heap) and 3% (stack) apart across two runs, since #54 made the bench back off instead of spinning.
+- `throughput`: it still spins while it waits, which made 8-producer rows vary by about ±10% before #54. Treat its 8P rows (`mpsc/8P_8C`, `contention/8P_small_ring`) as noisy.
+
+Confirm any drop with a second run before flagging it.

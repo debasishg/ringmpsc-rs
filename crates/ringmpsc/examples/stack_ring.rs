@@ -1,8 +1,9 @@
 //! Stack-allocated ring buffer examples.
 //!
 //! This example demonstrates `StackRing` and `StackChannel` — stack-allocated
-//! variants of the lock-free SPSC/MPSC primitives that achieve 2-4x higher
-//! throughput by eliminating heap pointer indirection.
+//! variants of the lock-free SPSC/MPSC primitives that keep the buffer inline,
+//! removing the heap pointer indirection. For measured throughput against the
+//! heap ring, see the README's Stack vs Heap table.
 //!
 //! Run with: cargo run --release --features stack-ring --example `stack_ring`
 

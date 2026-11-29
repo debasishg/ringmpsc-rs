@@ -55,9 +55,9 @@ Producer 3 ──→ [Ring 3] ──┘
 
 Criterion medians from `cargo bench -p ringmpsc-rs` (release build), plus the `bench_final` binary. The numbers depend a lot on how many performance cores the machine has, so each table names its machine and the commit it measured.
 
-### Apple M1 (MacBook Air, 16 GB) — `main` at `b1a26d8`, November 2026
+### Apple M1 (MacBook Air, 16 GB) — November 2026
 
-4 performance and 4 efficiency cores. Runs with more than 4 busy threads (the 8-producer rows) spill onto the efficiency cores.
+Measured on `main` at `b1a26d8`, except Stack vs Heap, which is at `93a8199`. 4 performance and 4 efficiency cores. Runs with more than 4 busy threads (the 8-producer rows) spill onto the efficiency cores.
 
 #### Core Throughput (`--bench throughput`)
 
@@ -89,7 +89,7 @@ Measured at `93a8199`, after #54. That PR made the threads in this benchmark bac
 
 The heap and stack cases in this benchmark don't write the same way. The heap ones write with `Reservation::extend`, which the compiler can vectorize; the stack ones still write one slot at a time through a raw pointer. So the table compares write loops as much as ring layouts. On the same M1 at `a2affaf` (April 2026), before the heap cases switched to `extend`, the stack ring was 2.1× faster for SPSC (6.38 vs 2.98 Gelem/s).
 
-The 8P rows gained the most from backing off (heap 5.80 → 8.68, stack 4.52 → 7.00 Gelem/s against `b1a26d8`). Eight producers and a consumer share 4 performance and 4 efficiency cores, and yielding lets them take turns instead of competing on spins. They are also much steadier now: about ±0.2% between samples, where they used to vary by about ±10%. The stack SPSC and MPSC 2P/4P rows vary by up to ±5% between runs.
+The 8P rows gained the most from backing off (heap 5.80 → 8.68, stack 4.52 → 7.00 Gelem/s against `b1a26d8`). Eight producers and a consumer share 4 performance and 4 efficiency cores, and yielding lets them take turns instead of competing on spins. They are also steadier. In the two runs since #54, heap 8P measured 8.72 and 8.68 Gelem/s and stack 8P 7.19 and 7.00 (about 1% and 3% apart); before #54 the 8P rows varied by about ±10% between runs. The SPSC and MPSC 2P/4P rows, heap and stack, vary by up to ±5% between runs.
 
 #### Allocator (`--bench allocator`)
 
