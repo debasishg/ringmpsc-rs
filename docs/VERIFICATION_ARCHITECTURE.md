@@ -80,7 +80,7 @@ Solid arrows mean the tool checks that artifact directly. Dashed arrows mean the
 | Concern | Quint | Verus | Lean | MBT / proptest | Borrow checker | Miri | loom | debug_assert |
 |---|---|---|---|---|---|---|---|---|
 | Protocol invariants (INV-SEQ, INV-INIT) | ✅ bounded | ✅ unbounded | ⬜ assumed | ✅ | ⬜ | 🟡 | 🟡 | ✅ |
-| Cache soundness (`cached_head`, `cached_tail`) | ✅ bounded ¹ | ✅ | 🟡 ⁵ | 🟡 | ⬜ | 🟡 | ✅ | ⬜ |
+| Cache soundness (`cached_head`, `cached_tail`) | ✅ bounded ¹ | ✅ | 🟡 ⁵ | 🟡 | ⬜ | 🟡 | ✅ | 🟡 ⁷ |
 | Index arithmetic, wrap-around | ⬜ | ✅ | ✅ ⁶ | 🟡 | ⬜ | 🟡 | ⬜ | 🟡 |
 | Liveness (no stuck items) | ✅ bounded | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ |
 | One producer, one consumer per ring | 🟡 assumed | ✅ verified ring ⁴ | ⬜ | ⬜ | ✅ | ✅ repro | ⬜ | ⬜ |
@@ -92,8 +92,9 @@ Solid arrows mean the tool checks that artifact directly. Dashed arrows mean the
 2. Verus treats atomics as sequentially consistent. That rules out reasoning about weaker orderings.
 3. Proven for the verified rings in `verus/ringmpsc-verified`: `ring.rs` (#22, single-threaded) and `spsc.rs` (#23, a producer and a consumer thread). Their slots are `PCell`s whose `PointsTo` tokens live in the protocol, so every read needs an initialized token. Not the production `Ring`.
 4. In `spsc.rs`, each side's protocol tokens exist once and the halves aren't `Clone`, so a second producer or consumer can't be created. In `channel.rs`, `register` hands each ring out at most once (a compare-and-swap withdraws its permission), and the consumer claim admits at most one `ChannelConsumer` (#25). The production crate enforces the same rules with `&mut` and the runtime `Consumer` claim (#12).
-5. `free_space_stale_conservative`: a stale `cached_head` never reports more free space than the real `head`, given INV-SEQ-04 (`tail - cached_head ≤ cap`) as a premise.
+5. `free_space_stale_conservative`: a stale `cached_head` never reports more free space than the real `head`, given INV-SEQ-04 (`cached_head ≤ head`, `tail - cached_head ≤ cap`) as premises.
 6. On the production `window.rs`, every input: `slot_index`, `occupancy`, `free_space`, `write_window`, `read_window`, `consume_count`, plus `reservation_disjoint` (an allowed reservation never maps to a slot in `[head, tail)`). Real `u64` arithmetic and both `usize` widths; sequence wrap past `u64::MAX` is excluded by INV-SEQ-03.
+7. Producer cache only: `debug_assert_cached_head_lags!` and `debug_assert_cached_head_bound!` check INV-SEQ-04 (`cached_head ≤ head`, `tail - cached_head ≤ cap`) in the `reserve` fast path of `Ring` and `StackRing`. CI runs them in an optimized build with debug assertions on. Nothing checks `cached_tail` at runtime.
 
 ## Quint and Verus: the overlap
 

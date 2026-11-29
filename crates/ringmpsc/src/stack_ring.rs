@@ -394,7 +394,8 @@ impl<T, const N: usize> StackRing<T, N> {
         let tail = self.tail.load(Ordering::Relaxed);
 
         // Fast path: check cached head
-        // SAFETY: cached_head is only written by the producer (this code path).
+        // SAFETY: cached_head is only written by the producer (this code path)
+        // (INV-SW-01).
         let cached_head = *self.cached_head.get();
         // INV-SEQ-04: the premise that makes a stale cached_head safe to use
         // [lean: free_space_stale_conservative].
@@ -408,6 +409,7 @@ impl<T, const N: usize> StackRing<T, N> {
 
         // Slow path: refresh cache from consumer's head
         let head = self.head.load(Ordering::Acquire);
+        // Safety: only the producer writes cached_head (INV-SW-01).
         *self.cached_head.get() = head;
 
         let space = crate::window::free_space(tail, head, N);
@@ -499,6 +501,7 @@ impl<T, const N: usize> StackRing<T, N> {
         let head = self.head.load(Ordering::Relaxed);
 
         // Fast path: check cached tail
+        // Safety: only the consumer reads or writes cached_tail (INV-SW-02).
         let mut cached_tail = *self.cached_tail.get();
 
         // `cached_tail` can trail `head` (`consume_batch*`, `consume_up_to`
@@ -508,6 +511,7 @@ impl<T, const N: usize> StackRing<T, N> {
         if cached_tail <= head {
             // Slow path: refresh cache from producer's tail
             cached_tail = self.tail.load(Ordering::Acquire);
+            // Safety: only the consumer writes cached_tail (INV-SW-02).
             *self.cached_tail.get() = cached_tail;
         }
         // `read_window` returns None when `cached_tail <= head`. Otherwise

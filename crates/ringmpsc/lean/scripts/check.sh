@@ -39,21 +39,26 @@ echo "==> charon: extracting ringmpsc_rs::window"
     --dest-file "$tmp/ringmpsc_rs.llbc" \
     -- -p ringmpsc-rs --lib --quiet)
 
-# Snapshot RingmpscRs/ as it is before regenerating, for --check-generated.
-mkdir -p "$tmp/before" "$lean_dir/RingmpscRs"
-cp -R "$lean_dir/RingmpscRs/." "$tmp/before/"
-
 echo "==> aeneas: generating RingmpscRs/"
-"$AENEAS_DIR/aeneas" -backend lean -split-files -dest "$lean_dir/RingmpscRs" \
+# Generate into an empty directory, so a file Aeneas no longer produces can't
+# survive from an earlier run (Aeneas writes files but never deletes any).
+mkdir -p "$tmp/generated" "$lean_dir/RingmpscRs"
+"$AENEAS_DIR/aeneas" -backend lean -split-files -dest "$tmp/generated" \
     "$tmp/ringmpsc_rs.llbc" > "$tmp/aeneas.log" 2>&1 || { cat "$tmp/aeneas.log"; exit 1; }
 
-if [[ "${1:-}" == "--check-generated" ]]; then
-    # `diff -r` also reports a newly generated file the snapshot lacked.
-    if ! diff -r "$tmp/before" "$lean_dir/RingmpscRs" > "$tmp/generated.diff"; then
-        cat "$tmp/generated.diff"
-        echo "error: RingmpscRs/ was stale and has now been regenerated; review it, commit it with window.rs, and rerun"
-        exit 1
-    fi
+# `diff -r` reports changed files and files only on one side: new output, or a
+# leftover that is no longer generated.
+stale=0
+diff -r "$lean_dir/RingmpscRs" "$tmp/generated" > "$tmp/generated.diff" || stale=1
+# Replace RingmpscRs/ with exactly what Aeneas generated.
+if [[ $stale -eq 1 ]]; then
+    rm -rf "$lean_dir/RingmpscRs"
+    cp -R "$tmp/generated" "$lean_dir/RingmpscRs"
+fi
+if [[ "${1:-}" == "--check-generated" && $stale -eq 1 ]]; then
+    cat "$tmp/generated.diff"
+    echo "error: RingmpscRs/ was stale and has now been regenerated; review it, commit it with window.rs, and rerun"
+    exit 1
 fi
 
 echo "==> lake build"
@@ -101,10 +106,21 @@ if unclosed="$(grep -rnE '\[lean:[^]]*$' "$crate_dir/src")"; then
     exit 1
 fi
 # Every `[lean: thm, ...]` cited in src/ must name an audited theorem.
-# `[lean:` with any spacing after the colon, so `[lean:foo]` is checked too.
-cited="$(grep -rhoE '\[lean:[[:space:]]*[^]]+\]' "$crate_dir/src" \
-    | sed -E 's/\[lean:[[:space:]]*(.*)\]/\1/' \
-    | tr ',' '\n' | tr -d ' ' | sort -u || true)"
+# `[lean:` with any spacing after the colon, so `[lean:foo]` is checked too,
+# and `[^]]*` so an empty `[lean: ]` is caught rather than skipped.
+# Written to a file, not captured with $(...), which would strip a trailing
+# empty name.
+{ grep -rhoE '\[lean:[^]]*\]' "$crate_dir/src" || true; } \
+    | sed -E 's/\[lean:(.*)\]/\1/' \
+    | tr ',' '\n' | tr -d '[:blank:]' > "$tmp/cited.txt"
+if awk '$0 == "" { f = 1 } END { exit !f }' "$tmp/cited.txt"; then
+    echo "error: a [lean: ...] citation in $crate_dir/src has an empty name (e.g. \`[lean: ]\` or a stray comma)"
+    exit 1
+fi
+cited="$(sort -u "$tmp/cited.txt")"
+# Generated match lemmas (`read_window_spec.match_1.eq_1`) are audited but are
+# not citable: a bare `eq_1` would otherwise match one by its last component.
+citable="$(grep -vE '\.match_[0-9]+\.eq_[0-9]+$' <<< "$theorems" || true)"
 if [[ -z "$cited" ]]; then
     echo "error: no [lean: ...] citations found in $crate_dir/src; the Safety comments should cite the theorems they rely on"
     exit 1
@@ -116,7 +132,7 @@ while IFS= read -r thm; do
     [[ -z "$thm" ]] && continue
     # Match the full name or its last component (citations omit the namespace).
     if ! awk -v t="$thm" '{ n = split($0, p, "."); if ($0 == t || p[n] == t) { found = 1; exit } }
-                          END { exit !found }' <<< "$theorems"; then
+                          END { exit !found }' <<< "$citable"; then
         echo "error: src/ cites [lean: $thm], but no audited theorem has that name"; status=1
     fi
 done <<< "$cited"

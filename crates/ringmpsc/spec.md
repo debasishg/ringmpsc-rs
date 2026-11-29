@@ -285,7 +285,7 @@ For code that sends through producers and reports success to its callers: every 
 | INV-SEQ-01 | [tests/integration_tests.rs](tests/integration_tests.rs) | `invariants.rs` → `ring.rs`, `stack_ring.rs` |
 | INV-SEQ-02 | [tests/integration_tests.rs](tests/integration_tests.rs) | `invariants.rs` → `ring.rs`, `stack_ring.rs` |
 | INV-SEQ-03 | [tests/integration_tests.rs](tests/integration_tests.rs) | `invariants.rs` → `ring.rs`, `stack_ring.rs` |
-| INV-SEQ-04 | Lean `free_space_stale_conservative` (premise `hstale`, assumed there); dynamically only in debug builds: the unit tests and Miri runs (release stress tests compile the `debug_assert!` out) | `invariants.rs` → `ring.rs`, `stack_ring.rs` (`reserve` fast path) |
+| INV-SEQ-04 | Lean `free_space_stale_conservative` (premises `hlag` and `hstale`, assumed there); Quint `cachesLag` and `cacheBound`; dynamically in debug builds, under Miri, and in CI's optimized `test ringmpsc with debug assertions` step | `invariants.rs` → `ring.rs`, `stack_ring.rs` (`reserve` fast path) |
 | INV-INIT-01 | [tests/miri_tests.rs](tests/miri_tests.rs) (UB detection) | `invariants.rs` → `ring.rs`, `stack_ring.rs` |
 | INV-INIT-02 | [tests/miri_tests.rs](tests/miri_tests.rs) (UB detection) | N/A (reservation API prevents) |
 | INV-INIT-03 | Structural (borrow checker) | N/A (structural) |

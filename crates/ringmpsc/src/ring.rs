@@ -390,8 +390,8 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         let tail = self.tail.load(Ordering::Relaxed);
 
         // Fast path: check cached head
-        // SAFETY: cached_head is only written by the producer (this code path).
-        // No other thread writes to it, so this unsynchronized read is safe.
+        // SAFETY: cached_head is only written by the producer (this code path)
+        // (INV-SW-01). No other thread writes to it, so this unsynchronized read is safe.
         let cached_head = unsafe { *self.cached_head.get() };
         // INV-SEQ-04: the premise that makes a stale cached_head safe to use
         // [lean: free_space_stale_conservative].
@@ -405,8 +405,8 @@ impl<T, A: BufferAllocator> Ring<T, A> {
 
         // Slow path: refresh cache
         let head = self.head.load(Ordering::Acquire);
-        // SAFETY: cached_head is only written by the producer (this code path).
-        // The Acquire load above synchronizes with the consumer's Release store.
+        // SAFETY: cached_head is only written by the producer (this code path)
+        // (INV-SW-01). The Acquire load above synchronizes with the consumer's Release store.
         unsafe { *self.cached_head.get() = head; }
 
         let space = crate::window::free_space(tail, head, self.capacity());
@@ -531,8 +531,8 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         let head = self.head.load(Ordering::Relaxed);
 
         // Fast path: check cached tail
-        // SAFETY: cached_tail is only written by the consumer (this code path).
-        // No other thread writes to it, so this unsynchronized read is safe.
+        // SAFETY: cached_tail is only written by the consumer (this code path)
+        // (INV-SW-02). No other thread writes to it, so this unsynchronized read is safe.
         let mut cached_tail = unsafe { *self.cached_tail.get() };
 
         // `cached_tail` can trail `head`: `consume_batch*`, `consume_up_to*`
@@ -542,8 +542,8 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         if cached_tail <= head {
             // Slow path: refresh cache
             cached_tail = self.tail.load(Ordering::Acquire);
-            // SAFETY: cached_tail is only written by the consumer (this code path).
-            // The Acquire load above synchronizes with the producer's Release store.
+            // SAFETY: cached_tail is only written by the consumer (this code path)
+            // (INV-SW-02). The Acquire load above synchronizes with the producer's Release store.
             unsafe { *self.cached_tail.get() = cached_tail; }
         }
         // `read_window` returns None when `cached_tail <= head`. Otherwise
