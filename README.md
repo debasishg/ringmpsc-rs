@@ -77,15 +77,19 @@ Criterion medians from `cargo bench -p ringmpsc-rs` (release build), plus the `b
 
 #### Stack vs Heap (`--features stack-ring --bench stack_vs_heap`)
 
+Measured at `93a8199`, after #54. That PR made the threads in this benchmark back off (spin, then yield) instead of spinning while they wait, so these figures replace the ones taken at `b1a26d8`.
+
 | Benchmark | Heap | Stack |
 |-----------|------|-------|
-| Single-thread | 1.46 Gelem/s | 1.46 Gelem/s |
-| SPSC | 7.00 Gelem/s | 6.16 Gelem/s |
-| MPSC 2P | 6.32 Gelem/s | 4.67 Gelem/s |
-| MPSC 4P | 7.22 Gelem/s | 6.17 Gelem/s |
-| MPSC 8P | 5.80 Gelem/s | 4.52 Gelem/s |
+| Single-thread | 1.47 Gelem/s | 1.47 Gelem/s |
+| SPSC | 6.72 Gelem/s | 5.79 Gelem/s |
+| MPSC 2P | 6.18 Gelem/s | 4.96 Gelem/s |
+| MPSC 4P | 7.31 Gelem/s | 5.78 Gelem/s |
+| MPSC 8P | 8.68 Gelem/s | 7.00 Gelem/s |
 
-The heap and stack cases in this benchmark no longer write the same way. The heap ones write with `Reservation::extend`, which the compiler can vectorize; the stack ones still write one slot at a time through a raw pointer. So the table compares write loops as much as ring layouts. On the same M1 at `a2affaf` (April 2026), before the heap cases switched to `extend`, the stack ring was 2.1× faster for SPSC (6.38 vs 2.98 Gelem/s). The 8P rows vary by about ±10% between runs.
+The heap and stack cases in this benchmark don't write the same way. The heap ones write with `Reservation::extend`, which the compiler can vectorize; the stack ones still write one slot at a time through a raw pointer. So the table compares write loops as much as ring layouts. On the same M1 at `a2affaf` (April 2026), before the heap cases switched to `extend`, the stack ring was 2.1× faster for SPSC (6.38 vs 2.98 Gelem/s).
+
+The 8P rows gained the most from backing off (heap 5.80 → 8.68, stack 4.52 → 7.00 Gelem/s against `b1a26d8`). Eight producers and a consumer share 4 performance and 4 efficiency cores, and yielding lets them take turns instead of competing on spins. They are also much steadier now: about ±0.2% between samples, where they used to vary by about ±10%. The stack SPSC and MPSC 2P/4P rows vary by up to ±5% between runs.
 
 #### Allocator (`--bench allocator`)
 
