@@ -111,55 +111,63 @@ The 8P rows gained the most from backing off (heap 5.80 → 8.68, stack 4.52 →
 
 Read these as an upper bound on producer write speed, not as a full message pipeline. Each consumer's callback ignores its `u32` items, so the compiler can skip reading them, and the 256 KB ring stays in cache. Scaling stops at 2P × 2C, where the 4 performance cores are all busy.
 
-### Apple M5 Pro (48 GB RAM) — `a2affaf`, April 2026
+### Apple M5 Pro (48 GB RAM) — December 2026
 
-These figures predate many changes to the code and to the benchmarks themselves. Since then the heap cases of `stack_vs_heap` and the whole of `bench_final` were rewritten (#33, #40, and `c52e4db`, which gave each producer its own channel), so those rows can't be compared with the M1 tables above. The `throughput` and `allocator` rows are closer to comparable.
+Measured on `main` at `17d996b`. macOS reports 6 "Super" and 12 "Performance" cores, so even the 8P × 8C runs (16 busy threads) fit on cores of their own. Each benchmark ran three times; the tables give the median of the three runs. Rows whose runs differed by more than 10% show the range below the table.
 
-**Criterion benchmarks** (100 samples, release build):
+#### Core Throughput (`--bench throughput`)
 
-#### Core Throughput
+| Benchmark | Throughput | April 2026 (`a2affaf`) |
+|-----------|-----------|------------------------|
+| SPSC (heap) | 4.27 Gelem/s | 3.77 Gelem/s |
+| MPSC 2P (heap) | 4.14 Gelem/s | 3.91 Gelem/s |
+| MPSC 4P (heap) | 4.12 Gelem/s | 3.78 Gelem/s |
+| MPSC 8P (heap) | 4.11 Gelem/s | 3.39 Gelem/s |
+| Batch 256 | 1.98 Gelem/s | 1.91 Gelem/s |
+| Batch 1024 | 3.28 Gelem/s | 3.06 Gelem/s |
+| Batch 4096 | 3.93 Gelem/s | 3.77 Gelem/s |
+| Batch 16384 | 4.10 Gelem/s | 4.00 Gelem/s |
+| Zero-copy reserve/commit | 1.57 Gelem/s | 937 Melem/s |
+| Contention, 4P small ring | 676 Melem/s | — |
+| Contention, 8P small ring | 1.18 Gelem/s | — |
 
-| Benchmark | Throughput |
-|-----------|-----------|
-| SPSC (heap) | 3.77 Gelem/s |
-| MPSC 2P (heap) | 3.91 Gelem/s |
-| MPSC 4P (heap) | 3.78 Gelem/s |
-| MPSC 8P (heap) | 3.39 Gelem/s |
-| Batch 256 | 1.91 Gelem/s |
-| Batch 1024 | 3.06 Gelem/s |
-| Batch 4096 | 3.77 Gelem/s |
-| Batch 16384 | 4.00 Gelem/s |
-| Zero-copy reserve/commit | 937 Melem/s |
+SPSC ranged from 3.83 to 4.28 Gelem/s. The MPSC rows no longer fall off as producers are added: 2P, 4P and 8P all measure about 4.1 Gelem/s, where in April 8P was 13% below 2P.
 
-#### Stack vs Heap
+#### Stack vs Heap (`--features stack-ring --bench stack_vs_heap`)
 
-| Benchmark | Heap | Stack | Speedup |
-|-----------|------|-------|---------|
-| Single-thread | 1.77 Gelem/s | 1.92 Gelem/s | 1.08× |
-| SPSC | 4.18 Gelem/s | **6.46 Gelem/s** | 1.54× |
-| MPSC 2P | 3.99 Gelem/s | 6.33 Gelem/s | 1.59× |
-| MPSC 4P | 3.83 Gelem/s | **9.39 Gelem/s** | **2.45×** |
-| MPSC 8P | 3.62 Gelem/s | 7.72 Gelem/s | 2.13× |
+| Benchmark | Heap | Stack | Stack ÷ Heap |
+|-----------|------|-------|--------------|
+| Single-thread | 1.92 Gelem/s | 1.88 Gelem/s | 0.98× |
+| SPSC | 7.78 Gelem/s | 5.83 Gelem/s | 0.75× |
+| MPSC 2P | 7.16 Gelem/s | 5.42 Gelem/s | 0.76× |
+| MPSC 4P | **12.36 Gelem/s** | 10.05 Gelem/s | 0.81× |
+| MPSC 8P | 11.30 Gelem/s | 10.06 Gelem/s | 0.89× |
 
-#### Allocator (Heap vs 128-byte Aligned)
+Ranges: heap 2P 6.70–7.59, stack 2P 5.11–6.41, stack 4P 8.45–10.94 Gelem/s.
+
+In April this table showed the stack ring well ahead (9.39 vs 3.83 Gelem/s at 4P, 2.45×). Now heap leads in every row. As on the M1, most of the change is in the heap cases, which since #33 write with the vectorizable `Reservation::extend` while the stack cases still write one slot at a time (see the note under the M1 table). Heap MPSC 4P went from 3.83 to 12.36 Gelem/s.
+
+#### Allocator (`--bench allocator`)
 
 | Benchmark | Heap | Aligned 128 |
 |-----------|------|-------------|
-| Single-thread | 1.68 Gelem/s | 1.70 Gelem/s |
-| SPSC threaded | 3.93 Gelem/s | 3.42 Gelem/s |
-| MPSC 4P | 3.25 Gelem/s | 3.39 Gelem/s |
+| Single-thread | 1.98 Gelem/s | 1.98 Gelem/s |
+| SPSC threaded | 4.22 Gelem/s | 4.22 Gelem/s |
+| MPSC 4P | 3.40 Gelem/s | 3.92 Gelem/s |
 
-#### End-to-End Scaling (bench_final, 500M msgs/producer, batch 32768)
+The MPSC 4P rows are noisy: heap ranged from 2.93 to 3.93 Gelem/s and aligned from 3.55 to 3.93, so the gap between the two medians is noise, not an allocator effect. The single-thread and SPSC rows agree to within 3% across runs and show no difference between the two allocators.
+
+#### End-to-End (`bench_final`, 500M msgs/producer, batch 32768, 64K-slot ring)
 
 | Config | Aggregate Throughput |
 |--------|---------------------|
-| 1P × 1C | 2.00 B msg/s |
-| 2P × 2C | 4.26 B msg/s |
-| 4P × 4C | 8.40 B msg/s |
-| 6P × 6C | 12.53 B msg/s |
-| 8P × 8C | **16.85 B msg/s** |
+| 1P × 1C | 11.19 B msg/s |
+| 2P × 2C | 31.67 B msg/s |
+| 4P × 4C | 61.01 B msg/s |
+| 6P × 6C | **70.30 B msg/s** |
+| 8P × 8C | 68.96 B msg/s |
 
-On this machine, with the code of the time, throughput roughly doubled with each doubling of producers, and the stack channel peaked at 9.39 Gelem/s (4P), 2.45× the heap channel.
+1P × 1C ranged from 11.03 to 13.76 B msg/s; the other rows varied by under 8%. As with the M1 figures, read these as an upper bound on producer write speed: the consumer callback ignores its items and the 256 KB ring stays in cache. Throughput scales almost linearly up to 4P × 4C and levels off at about 70 B msg/s from 6P × 6C, although 8P × 8C still has a core per thread. This table replaces the April one (2.00–16.85 B msg/s), which measured an earlier version of `bench_final` that `c52e4db` rewrote to give each producer its own channel, so the two can't be compared.
 
 ## Quick Start
 
