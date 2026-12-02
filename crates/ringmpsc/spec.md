@@ -246,6 +246,12 @@ Each item is dropped exactly once:
 - Either by `Ring::drop()` (unconsumed items)
 - Or by consumption (handler receives ownership)
 
+This must hold when the handler, or `T::drop` of an item being consumed, panics inside a consume loop. A consume loop moves each item out of its slot before it runs user code, so `head` must already be past that slot if the user code unwinds. Otherwise `Ring::drop()` or the next consume treats the moved-out items as live and drops or delivers them again.
+
+The ring destructors give a weaker guarantee. If `T::drop` panics while `Ring::drop()` or `StackRing::drop()` drops the unconsumed items, the items after it are leaked: never dropped twice, but never dropped at all. If that destructor already runs during an unwind, the second panic aborts the process.
+
+**Enforced by**: every consume loop (`Ring::consume_batch*` / `consume_up_to*`, `StackRing::consume_batch*` / `consume_up_to`) tracks its position in a `ConsumedHead` guard (`ring.rs`). The loop advances the guard after it moves an item out and before it calls the handler, and the guard's `Drop` stores `head` with `Release`, on a normal exit and on unwind alike.
+
 ## 8. Channel-Level Invariants
 
 ### INV-CH-01: One Ring Per Producer
@@ -312,7 +318,7 @@ consumer: flag = 1;          fence(SeqCst);  recheck rings;  park
 | INV-RES-03 | [tests/miri_tests.rs](tests/miri_tests.rs) | `invariants.rs` → `reservation.rs` |
 | INV-DROP-01 | [tests/miri_tests.rs](tests/miri_tests.rs) + manual review | `invariants.rs` → `ring.rs`, `stack_ring.rs` `Drop` impls |
 | INV-DROP-02 | [tests/miri_tests.rs](tests/miri_tests.rs) | N/A (verified by Miri — `assume_init_read` + RAII) |
-| INV-DROP-03 | `DropTracker` unit tests in `ring.rs`, `stack_ring.rs` | N/A (tested) |
+| INV-DROP-03 | `DropTracker` unit tests in `ring.rs`, `stack_ring.rs`; [tests/consume_panic_tests.rs](tests/consume_panic_tests.rs) (panicking handler on every consume loop, also under Miri) | N/A (structural: `ConsumedHead` guard) |
 | INV-CH-01 | Config validation | `config.rs` assertions |
 | INV-CH-02 | Structural (single consumer API) | N/A (structural) |
 | INV-CH-03 | [tests/integration_tests.rs](tests/integration_tests.rs), [tests/miri_stack_overlap_test.rs](tests/miri_stack_overlap_test.rs) (concurrent, under Miri) | `invariants.rs` → `channel.rs`, `stack_channel.rs` |

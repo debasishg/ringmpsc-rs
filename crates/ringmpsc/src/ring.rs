@@ -9,6 +9,70 @@ use std::mem::MaybeUninit;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+/// Publishes the consumer's `head` when a consume loop ends, normally or by
+/// unwinding (INV-DROP-03).
+///
+/// A consume loop moves each item out of its slot before it hands the item
+/// to the user's handler. If the handler, or `T::drop`, panics, the items
+/// already moved out no longer live in the ring. Were `head` still to point
+/// before them, `Ring::drop` (or the next consume) would treat them as live
+/// and drop or deliver them a second time.
+///
+/// The loop calls [`ConsumedHead::advance`] after it moves an item out and
+/// before it runs any user code, so `pos` is always one past the last slot
+/// whose item has left the ring. Dropping the guard stores `pos` with
+/// `Release`, the same store a loop that finishes would make, so the
+/// producer may reuse exactly the slots the consumer is done with.
+///
+/// With `metrics` set, the same drop also counts the items moved out as
+/// received (one batch if any moved), so the counters match `head` on
+/// unwind too.
+pub(crate) struct ConsumedHead<'a> {
+    head: &'a AtomicU64,
+    start: u64,
+    pos: u64,
+    metrics: Option<&'a Metrics>,
+}
+
+impl<'a> ConsumedHead<'a> {
+    /// Starts at `pos`, the `head` this consume read.
+    #[inline]
+    pub(crate) fn new(head: &'a AtomicU64, pos: u64, metrics: Option<&'a Metrics>) -> Self {
+        Self {
+            head,
+            start: pos,
+            pos,
+            metrics,
+        }
+    }
+
+    /// Records that the item at the current position has left the ring.
+    #[inline]
+    pub(crate) fn advance(&mut self) {
+        self.pos = self.pos.wrapping_add(1);
+    }
+
+    /// One past the last slot whose item has left the ring.
+    #[inline]
+    pub(crate) fn pos(&self) -> u64 {
+        self.pos
+    }
+}
+
+impl Drop for ConsumedHead<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.head.store(self.pos, Ordering::Release);
+        if let Some(metrics) = self.metrics {
+            let moved = self.pos.wrapping_sub(self.start);
+            if moved > 0 {
+                metrics.add_messages_received(moved);
+                metrics.add_batches_received(1);
+            }
+        }
+    }
+}
+
 /// `tail - head`, read from any thread as one consistent snapshot.
 ///
 /// `head` and `tail` are separate atomics, and both can move between the
@@ -733,11 +797,17 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         }
 
         let mask = self.mask();
-        let mut pos = head;
-        let mut count = 0;
+        // Publishes `head` past every item moved out, even if the handler
+        // unwinds (INV-DROP-03).
+        let mut consumed = ConsumedHead::new(
+            &self.head,
+            head,
+            self.config.enable_metrics.then_some(&self.metrics),
+        );
 
         // Process all available items (no atomics in loop!)
-        while pos != tail {
+        while consumed.pos() != tail {
+            let pos = consumed.pos();
             // INV-INIT-01: Verify we're reading from initialized range
             debug_assert_initialized_read!(pos, head, tail);
 
@@ -747,26 +817,23 @@ impl<T, A: BufferAllocator> Ring<T, A> {
             // 2. Items in [head, tail) were fully written by producer
             // 3. The Acquire load on tail synchronizes with producer's Release store
             // 4. assume_init_read moves ownership out - item will be dropped after handler
-            // 5. Only consumer reads these slots; after head advances, slots are "empty"
-            //    and producer can reuse them
+            // 5. Only consumer reads these slots; `consumed` publishes head past this
+            //    slot before any user code runs, so the slot is never read or dropped
+            //    again, even on unwind (INV-DROP-03)
             // 6. Reading through `slot()` copies the one slot out without
             //    forming a reference that spans slots the producer owns.
             let item = unsafe { self.slot(idx).read().assume_init() };
+            // The item has left the ring; count it before user code can unwind.
+            consumed.advance();
             handler(&item);
             // `item` is dropped here, ensuring proper cleanup for T: Drop
-            pos = pos.wrapping_add(1);
-            count += 1;
         }
 
-        // Single atomic update for entire batch
-        self.head.store(tail, Ordering::Release);
+        // Single atomic update for entire batch: `consumed.pos() == tail`.
+        // Also counts the batch in the metrics, when enabled.
+        drop(consumed);
 
-        if self.config.enable_metrics {
-            self.metrics.add_messages_received(count as u64);
-            self.metrics.add_batches_received(1);
-        }
-
-        count
+        avail
     }
 
     /// Process ALL available items with a single head update, transferring ownership.
@@ -824,11 +891,17 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         }
 
         let mask = self.mask();
-        let mut pos = head;
-        let mut count = 0;
+        // Publishes `head` past every item moved out, even if the handler
+        // unwinds (INV-DROP-03).
+        let mut consumed = ConsumedHead::new(
+            &self.head,
+            head,
+            self.config.enable_metrics.then_some(&self.metrics),
+        );
 
         // Process all available items (no atomics in loop!)
-        while pos != tail {
+        while consumed.pos() != tail {
+            let pos = consumed.pos();
             // INV-INIT-01: Verify we're reading from initialized range
             debug_assert_initialized_read!(pos, head, tail);
 
@@ -838,24 +911,22 @@ impl<T, A: BufferAllocator> Ring<T, A> {
             // 2. Items in [head, tail) were fully written by producer
             // 3. The Acquire load on tail synchronizes with producer's Release store
             // 4. assume_init_read moves ownership out - handler takes ownership
-            // 5. Only consumer reads these slots; after head advances, slots are "empty"
+            // 5. Only consumer reads these slots; `consumed` publishes head past this
+            //    slot before any user code runs, so the slot is never read or dropped
+            //    again, even on unwind (INV-DROP-03)
             // 6. Reading through `slot()` copies the one slot out without
             //    forming a reference that spans slots the producer owns.
             let item = unsafe { self.slot(idx).read().assume_init() };
+            // The item has left the ring; count it before user code can unwind.
+            consumed.advance();
             handler(item); // Transfer ownership to handler
-            pos = pos.wrapping_add(1);
-            count += 1;
         }
 
-        // Single atomic update for entire batch
-        self.head.store(tail, Ordering::Release);
+        // Single atomic update for entire batch: `consumed.pos() == tail`.
+        // Also counts the batch in the metrics, when enabled.
+        drop(consumed);
 
-        if self.config.enable_metrics {
-            self.metrics.add_messages_received(count as u64);
-            self.metrics.add_batches_received(1);
-        }
-
-        count
+        avail
     }
 
     /// Consume up to `max_items` with a single head update.
@@ -897,11 +968,18 @@ impl<T, A: BufferAllocator> Ring<T, A> {
 
         let to_consume = crate::window::consume_count(avail, max_items);
         let mask = self.mask();
-        let mut pos = head;
-        let mut count = 0;
+        let end = head.wrapping_add(to_consume as u64);
+        // Publishes `head` past every item moved out, even if the handler
+        // unwinds (INV-DROP-03).
+        let mut consumed = ConsumedHead::new(
+            &self.head,
+            head,
+            self.config.enable_metrics.then_some(&self.metrics),
+        );
 
         // Process up to max_items
-        while count < to_consume {
+        while consumed.pos() != end {
+            let pos = consumed.pos();
             // INV-INIT-01: Verify we're reading from initialized range
             debug_assert_initialized_read!(pos, head, tail);
 
@@ -911,26 +989,23 @@ impl<T, A: BufferAllocator> Ring<T, A> {
             // 2. Items in [head, tail) were fully written by producer
             // 3. The Acquire load on tail synchronizes with producer's Release store
             // 4. assume_init_read moves ownership out - item will be dropped after handler
-            // 5. Only consumer reads these slots; after head advances, slots are "empty"
-            //    and producer can reuse them
+            // 5. Only consumer reads these slots; `consumed` publishes head past this
+            //    slot before any user code runs, so the slot is never read or dropped
+            //    again, even on unwind (INV-DROP-03)
             // 6. Reading through `slot()` copies the one slot out without
             //    forming a reference that spans slots the producer owns.
             let item = unsafe { self.slot(idx).read().assume_init() };
+            // The item has left the ring; count it before user code can unwind.
+            consumed.advance();
             handler(&item);
             // `item` is dropped here, ensuring proper cleanup for T: Drop
-            pos = pos.wrapping_add(1);
-            count += 1;
         }
 
-        // Single atomic update for the batch
-        self.head.store(head.wrapping_add(count as u64), Ordering::Release);
+        // Single atomic update for the batch: `consumed.pos() == end`.
+        // Also counts the batch in the metrics, when enabled.
+        drop(consumed);
 
-        if self.config.enable_metrics {
-            self.metrics.add_messages_received(count as u64);
-            self.metrics.add_batches_received(1);
-        }
-
-        count
+        to_consume
     }
 
     /// Consume up to `max_items` with a single head update, transferring ownership.
@@ -974,11 +1049,18 @@ impl<T, A: BufferAllocator> Ring<T, A> {
 
         let to_consume = crate::window::consume_count(avail, max_items);
         let mask = self.mask();
-        let mut pos = head;
-        let mut count = 0;
+        let end = head.wrapping_add(to_consume as u64);
+        // Publishes `head` past every item moved out, even if the handler
+        // unwinds (INV-DROP-03).
+        let mut consumed = ConsumedHead::new(
+            &self.head,
+            head,
+            self.config.enable_metrics.then_some(&self.metrics),
+        );
 
         // Process up to max_items
-        while count < to_consume {
+        while consumed.pos() != end {
+            let pos = consumed.pos();
             // INV-INIT-01: Verify we're reading from initialized range
             debug_assert_initialized_read!(pos, head, tail);
 
@@ -988,24 +1070,22 @@ impl<T, A: BufferAllocator> Ring<T, A> {
             // 2. Items in [head, tail) were fully written by producer
             // 3. The Acquire load on tail synchronizes with producer's Release store
             // 4. assume_init_read moves ownership out - handler takes ownership
-            // 5. Only consumer reads these slots; after head advances, slots are "empty"
+            // 5. Only consumer reads these slots; `consumed` publishes head past this
+            //    slot before any user code runs, so the slot is never read or dropped
+            //    again, even on unwind (INV-DROP-03)
             // 6. Reading through `slot()` copies the one slot out without
             //    forming a reference that spans slots the producer owns.
             let item = unsafe { self.slot(idx).read().assume_init() };
+            // The item has left the ring; count it before user code can unwind.
+            consumed.advance();
             handler(item); // Transfer ownership to handler
-            pos = pos.wrapping_add(1);
-            count += 1;
         }
 
-        // Single atomic update for the batch
-        self.head.store(head.wrapping_add(count as u64), Ordering::Release);
+        // Single atomic update for the batch: `consumed.pos() == end`.
+        // Also counts the batch in the metrics, when enabled.
+        drop(consumed);
 
-        if self.config.enable_metrics {
-            self.metrics.add_messages_received(count as u64);
-            self.metrics.add_batches_received(1);
-        }
-
-        count
+        to_consume
     }
 
     // ---------------------------------------------------------------------
