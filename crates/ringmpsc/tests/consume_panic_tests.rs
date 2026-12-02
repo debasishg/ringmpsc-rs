@@ -6,7 +6,10 @@
 //! items not yet handed out are still delivered, once, in order.
 //!
 //! They cover every consume loop: the four on `Ring` (through `Consumer`)
-//! and the three on `StackRing` (through `StackConsumer`). Items own a `Box`,
+//! and the three on `StackRing` (through `StackConsumer`), plus a batch
+//! limit below the items available, a panic in `T::drop` instead of the
+//! handler, a batch that wraps the end of the buffer, and the receive
+//! metrics after a panic. Items own a `Box`,
 //! so under Miri a double drop is also reported as a double free:
 //!
 //! ```text
@@ -23,10 +26,19 @@ use std::sync::Arc;
 const ITEMS: u64 = 4;
 const PANIC_AT: u64 = 2;
 
+/// Slots in every ring these tests build (`ring_bits = 3`, `N = 8`).
+const CAPACITY: u64 = 8;
+
+/// Fillers pushed and consumed before the test items, so that the test batch
+/// starts at slot 6 and wraps past the end of the buffer.
+const WRAP_SKIP: u64 = CAPACITY - PANIC_AT;
+
 /// An item that owns heap memory and counts its drops.
 struct Item {
     value: Box<u64>,
     drops: Arc<AtomicUsize>,
+    /// `Drop` panics, after counting the drop.
+    panic_on_drop: bool,
 }
 
 impl Item {
@@ -34,13 +46,23 @@ impl Item {
         Self {
             value: Box::new(value),
             drops: Arc::clone(drops),
+            panic_on_drop: false,
         }
+    }
+
+    /// Item `value`, whose `Drop` panics if it is `PANIC_AT` and
+    /// `drop_panics` is set.
+    fn test_item(value: u64, drops: &Arc<AtomicUsize>, drop_panics: bool) -> Self {
+        let mut item = Self::new(value, drops);
+        item.panic_on_drop = drop_panics && value == PANIC_AT;
+        item
     }
 }
 
 impl Drop for Item {
     fn drop(&mut self) {
         self.drops.fetch_add(1, Ordering::Relaxed);
+        assert!(!self.panic_on_drop, "Item {} panics in drop", self.value);
     }
 }
 
@@ -71,7 +93,11 @@ fn check_after_panic(seen: &[u64], drops: &AtomicUsize, drain: impl FnOnce() -> 
     );
 
     let rest: Vec<u64> = (PANIC_AT + 1..ITEMS).collect();
-    assert_eq!(drain(), rest, "items after the panic are delivered once, in order");
+    assert_eq!(
+        drain(),
+        rest,
+        "items after the panic are delivered once, in order"
+    );
     assert_eq!(drops.load(Ordering::Relaxed), ITEMS as usize);
 }
 
@@ -80,10 +106,32 @@ fn check_after_panic(seen: &[u64], drops: &AtomicUsize, drain: impl FnOnce() -> 
 // ---------------------------------------------------------------------------
 
 fn heap_channel(drops: &Arc<AtomicUsize>) -> Channel<Item> {
-    let channel = Channel::new(Config::new(3, 1, false));
+    heap_channel_with(drops, false, 0, false)
+}
+
+/// Pushes items `0..ITEMS` into a fresh channel. First pushes and consumes
+/// `skip` fillers, which moves the batch's start to slot `skip`. With
+/// `drop_panics`, item `PANIC_AT` panics in `Drop`.
+fn heap_channel_with(
+    drops: &Arc<AtomicUsize>,
+    metrics: bool,
+    skip: u64,
+    drop_panics: bool,
+) -> Channel<Item> {
+    let channel = Channel::new(Config::new(3, 1, metrics));
     let producer = channel.register().expect("register a producer");
+    let filler_drops = Arc::new(AtomicUsize::new(0));
+    for v in 0..skip {
+        assert!(producer.push(Item::new(v, &filler_drops)), "ring has room");
+    }
+    let mut consumer = channel.consumer().expect("take the consumer");
+    assert_eq!(consumer.consume_all(|_| {}), skip as usize);
+    drop(consumer);
     for v in 0..ITEMS {
-        assert!(producer.push(Item::new(v, drops)), "ring has room");
+        assert!(
+            producer.push(Item::test_item(v, drops, drop_panics)),
+            "ring has room"
+        );
     }
     channel
 }
@@ -177,6 +225,118 @@ fn heap_panic_then_drop_channel_drops_each_item_once() {
     assert_eq!(drops.load(Ordering::Relaxed), ITEMS as usize);
 }
 
+/// A batch limit below the items available: the loop stops at `end`, not
+/// `tail`, so the unwind must publish `head` at the panic, and the item past
+/// `end` must stay in the ring.
+#[test]
+fn heap_consume_all_up_to_partial_batch_panic_drops_once() {
+    let max = (PANIC_AT + 1) as usize;
+    assert!(max < ITEMS as usize);
+    let drops = Arc::new(AtomicUsize::new(0));
+    let channel = heap_channel(&drops);
+    let seen = consume_until_panic(|seen| {
+        let mut consumer = channel.consumer().expect("take the consumer");
+        consumer.consume_all_up_to(max, |item| {
+            seen.push(*item.value);
+            panic_at(*item.value);
+        });
+    });
+    check_after_panic(&seen, &drops, || heap_drain(&channel));
+    drop(channel);
+    assert_eq!(drops.load(Ordering::Relaxed), ITEMS as usize);
+}
+
+#[test]
+fn heap_consume_all_up_to_owned_partial_batch_panic_drops_once() {
+    let max = (PANIC_AT + 1) as usize;
+    let drops = Arc::new(AtomicUsize::new(0));
+    let channel = heap_channel(&drops);
+    let seen = consume_until_panic(|seen| {
+        let mut consumer = channel.consumer().expect("take the consumer");
+        consumer.consume_all_up_to_owned(max, |item| {
+            seen.push(*item.value);
+            panic_at(*item.value);
+        });
+    });
+    check_after_panic(&seen, &drops, || heap_drain(&channel));
+    drop(channel);
+    assert_eq!(drops.load(Ordering::Relaxed), ITEMS as usize);
+}
+
+/// `T::drop` panics instead of the handler: in `consume_all` the loop drops
+/// the item after the handler returns.
+#[test]
+fn heap_consume_all_drop_panic_drops_once() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let channel = heap_channel_with(&drops, false, 0, true);
+    let seen = consume_until_panic(|seen| {
+        let mut consumer = channel.consumer().expect("take the consumer");
+        consumer.consume_all(|item| seen.push(*item.value));
+    });
+    check_after_panic(&seen, &drops, || heap_drain(&channel));
+    drop(channel);
+    assert_eq!(drops.load(Ordering::Relaxed), ITEMS as usize);
+}
+
+/// `T::drop` panics inside the handler, which owns the item and drops it.
+#[test]
+fn heap_consume_all_owned_drop_panic_drops_once() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let channel = heap_channel_with(&drops, false, 0, true);
+    let seen = consume_until_panic(|seen| {
+        let mut consumer = channel.consumer().expect("take the consumer");
+        consumer.consume_all_owned(|item| seen.push(*item.value));
+    });
+    check_after_panic(&seen, &drops, || heap_drain(&channel));
+    drop(channel);
+    assert_eq!(drops.load(Ordering::Relaxed), ITEMS as usize);
+}
+
+/// The batch starts at slot 6 of 8, so the panic lands after the wrap.
+#[test]
+fn heap_wrapped_batch_panic_drops_once() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let channel = heap_channel_with(&drops, false, WRAP_SKIP, false);
+    let seen = consume_until_panic(|seen| {
+        let mut consumer = channel.consumer().expect("take the consumer");
+        consumer.consume_all(|item| {
+            seen.push(*item.value);
+            panic_at(*item.value);
+        });
+    });
+    check_after_panic(&seen, &drops, || heap_drain(&channel));
+    drop(channel);
+    assert_eq!(drops.load(Ordering::Relaxed), ITEMS as usize);
+}
+
+/// The receive metrics count the items moved out before the panic, so they
+/// stay in step with `head`.
+#[test]
+fn heap_panic_keeps_metrics_in_step() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let channel = heap_channel_with(&drops, true, 0, false);
+    let _ = consume_until_panic(|seen| {
+        let mut consumer = channel.consumer().expect("take the consumer");
+        consumer.consume_all(|item| {
+            seen.push(*item.value);
+            panic_at(*item.value);
+        });
+    });
+    let m = channel.metrics();
+    assert_eq!(m.messages_sent, ITEMS);
+    assert_eq!(
+        m.messages_received,
+        PANIC_AT + 1,
+        "items moved out before the panic"
+    );
+    assert_eq!(m.batches_received, 1);
+
+    assert_eq!(heap_drain(&channel).len() as u64, ITEMS - PANIC_AT - 1);
+    let m = channel.metrics();
+    assert_eq!(m.messages_received, m.messages_sent);
+    assert_eq!(m.batches_received, 2);
+}
+
 // ---------------------------------------------------------------------------
 // `StackRing`, through `StackChannel` / `StackConsumer`
 // ---------------------------------------------------------------------------
@@ -189,11 +349,26 @@ mod stack {
     type Stack = StackChannel<Item, 8, 1>;
 
     fn stack_channel(drops: &Arc<AtomicUsize>) -> Stack {
+        stack_channel_with(drops, 0, false)
+    }
+
+    /// As [`super::heap_channel_with`], without metrics.
+    fn stack_channel_with(drops: &Arc<AtomicUsize>, skip: u64, drop_panics: bool) -> Stack {
         let channel = Stack::new();
         {
             let producer = channel.register().expect("register a producer");
+            let filler_drops = Arc::new(AtomicUsize::new(0));
+            for v in 0..skip {
+                assert!(producer.push(Item::new(v, &filler_drops)), "ring has room");
+            }
+            let mut consumer = channel.consumer().expect("take the consumer");
+            assert_eq!(consumer.consume_all(|_| {}), skip as usize);
+            drop(consumer);
             for v in 0..ITEMS {
-                assert!(producer.push(Item::new(v, drops)), "ring has room");
+                assert!(
+                    producer.push(Item::test_item(v, drops, drop_panics)),
+                    "ring has room"
+                );
             }
         }
         channel
@@ -265,6 +440,52 @@ mod stack {
                 panic_at(*item.value);
             });
         });
+        drop(channel);
+        assert_eq!(drops.load(Ordering::Relaxed), ITEMS as usize);
+    }
+
+    #[test]
+    fn stack_consume_all_up_to_partial_batch_panic_drops_once() {
+        let max = (PANIC_AT + 1) as usize;
+        let drops = Arc::new(AtomicUsize::new(0));
+        let channel = stack_channel(&drops);
+        let seen = consume_until_panic(|seen| {
+            let mut consumer = channel.consumer().expect("take the consumer");
+            consumer.consume_all_up_to(max, |item| {
+                seen.push(*item.value);
+                panic_at(*item.value);
+            });
+        });
+        check_after_panic(&seen, &drops, || stack_drain(&channel));
+        drop(channel);
+        assert_eq!(drops.load(Ordering::Relaxed), ITEMS as usize);
+    }
+
+    #[test]
+    fn stack_consume_all_drop_panic_drops_once() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let channel = stack_channel_with(&drops, 0, true);
+        let seen = consume_until_panic(|seen| {
+            let mut consumer = channel.consumer().expect("take the consumer");
+            consumer.consume_all(|item| seen.push(*item.value));
+        });
+        check_after_panic(&seen, &drops, || stack_drain(&channel));
+        drop(channel);
+        assert_eq!(drops.load(Ordering::Relaxed), ITEMS as usize);
+    }
+
+    #[test]
+    fn stack_wrapped_batch_panic_drops_once() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let channel = stack_channel_with(&drops, WRAP_SKIP, false);
+        let seen = consume_until_panic(|seen| {
+            let mut consumer = channel.consumer().expect("take the consumer");
+            consumer.consume_all(|item| {
+                seen.push(*item.value);
+                panic_at(*item.value);
+            });
+        });
+        check_after_panic(&seen, &drops, || stack_drain(&channel));
         drop(channel);
         assert_eq!(drops.load(Ordering::Relaxed), ITEMS as usize);
     }

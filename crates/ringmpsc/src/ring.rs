@@ -23,16 +23,27 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// whose item has left the ring. Dropping the guard stores `pos` with
 /// `Release`, the same store a loop that finishes would make, so the
 /// producer may reuse exactly the slots the consumer is done with.
+///
+/// With `metrics` set, the same drop also counts the items moved out as
+/// received (one batch if any moved), so the counters match `head` on
+/// unwind too.
 pub(crate) struct ConsumedHead<'a> {
     head: &'a AtomicU64,
+    start: u64,
     pos: u64,
+    metrics: Option<&'a Metrics>,
 }
 
 impl<'a> ConsumedHead<'a> {
     /// Starts at `pos`, the `head` this consume read.
     #[inline]
-    pub(crate) fn new(head: &'a AtomicU64, pos: u64) -> Self {
-        Self { head, pos }
+    pub(crate) fn new(head: &'a AtomicU64, pos: u64, metrics: Option<&'a Metrics>) -> Self {
+        Self {
+            head,
+            start: pos,
+            pos,
+            metrics,
+        }
     }
 
     /// Records that the item at the current position has left the ring.
@@ -52,6 +63,13 @@ impl Drop for ConsumedHead<'_> {
     #[inline]
     fn drop(&mut self) {
         self.head.store(self.pos, Ordering::Release);
+        if let Some(metrics) = self.metrics {
+            let moved = self.pos.wrapping_sub(self.start);
+            if moved > 0 {
+                metrics.add_messages_received(moved);
+                metrics.add_batches_received(1);
+            }
+        }
     }
 }
 
@@ -781,7 +799,11 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         let mask = self.mask();
         // Publishes `head` past every item moved out, even if the handler
         // unwinds (INV-DROP-03).
-        let mut consumed = ConsumedHead::new(&self.head, head);
+        let mut consumed = ConsumedHead::new(
+            &self.head,
+            head,
+            self.config.enable_metrics.then_some(&self.metrics),
+        );
 
         // Process all available items (no atomics in loop!)
         while consumed.pos() != tail {
@@ -808,15 +830,10 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         }
 
         // Single atomic update for entire batch: `consumed.pos() == tail`.
+        // Also counts the batch in the metrics, when enabled.
         drop(consumed);
-        let count = avail;
 
-        if self.config.enable_metrics {
-            self.metrics.add_messages_received(count as u64);
-            self.metrics.add_batches_received(1);
-        }
-
-        count
+        avail
     }
 
     /// Process ALL available items with a single head update, transferring ownership.
@@ -876,7 +893,11 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         let mask = self.mask();
         // Publishes `head` past every item moved out, even if the handler
         // unwinds (INV-DROP-03).
-        let mut consumed = ConsumedHead::new(&self.head, head);
+        let mut consumed = ConsumedHead::new(
+            &self.head,
+            head,
+            self.config.enable_metrics.then_some(&self.metrics),
+        );
 
         // Process all available items (no atomics in loop!)
         while consumed.pos() != tail {
@@ -902,15 +923,10 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         }
 
         // Single atomic update for entire batch: `consumed.pos() == tail`.
+        // Also counts the batch in the metrics, when enabled.
         drop(consumed);
-        let count = avail;
 
-        if self.config.enable_metrics {
-            self.metrics.add_messages_received(count as u64);
-            self.metrics.add_batches_received(1);
-        }
-
-        count
+        avail
     }
 
     /// Consume up to `max_items` with a single head update.
@@ -955,7 +971,11 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         let end = head.wrapping_add(to_consume as u64);
         // Publishes `head` past every item moved out, even if the handler
         // unwinds (INV-DROP-03).
-        let mut consumed = ConsumedHead::new(&self.head, head);
+        let mut consumed = ConsumedHead::new(
+            &self.head,
+            head,
+            self.config.enable_metrics.then_some(&self.metrics),
+        );
 
         // Process up to max_items
         while consumed.pos() != end {
@@ -982,15 +1002,10 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         }
 
         // Single atomic update for the batch: `consumed.pos() == end`.
+        // Also counts the batch in the metrics, when enabled.
         drop(consumed);
-        let count = to_consume;
 
-        if self.config.enable_metrics {
-            self.metrics.add_messages_received(count as u64);
-            self.metrics.add_batches_received(1);
-        }
-
-        count
+        to_consume
     }
 
     /// Consume up to `max_items` with a single head update, transferring ownership.
@@ -1037,7 +1052,11 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         let end = head.wrapping_add(to_consume as u64);
         // Publishes `head` past every item moved out, even if the handler
         // unwinds (INV-DROP-03).
-        let mut consumed = ConsumedHead::new(&self.head, head);
+        let mut consumed = ConsumedHead::new(
+            &self.head,
+            head,
+            self.config.enable_metrics.then_some(&self.metrics),
+        );
 
         // Process up to max_items
         while consumed.pos() != end {
@@ -1063,15 +1082,10 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         }
 
         // Single atomic update for the batch: `consumed.pos() == end`.
+        // Also counts the batch in the metrics, when enabled.
         drop(consumed);
-        let count = to_consume;
 
-        if self.config.enable_metrics {
-            self.metrics.add_messages_received(count as u64);
-            self.metrics.add_batches_received(1);
-        }
-
-        count
+        to_consume
     }
 
     // ---------------------------------------------------------------------

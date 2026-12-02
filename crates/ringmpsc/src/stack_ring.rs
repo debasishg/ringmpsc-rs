@@ -53,9 +53,9 @@ use crate::invariants::{
     debug_assert_monotonic, debug_assert_no_wrap, debug_assert_slot_in_bounds,
 };
 
+use crate::ring::ConsumedHead;
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
-use crate::ring::ConsumedHead;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 // =============================================================================
@@ -644,7 +644,7 @@ impl<T, const N: usize> StackRing<T, N> {
 
         // Publishes `head` past every item moved out, even if the handler
         // unwinds (INV-DROP-03).
-        let mut consumed = ConsumedHead::new(&self.head, head);
+        let mut consumed = ConsumedHead::new(&self.head, head, None);
 
         // Process all available items (no atomics in loop!)
         while consumed.pos() != tail {
@@ -692,7 +692,7 @@ impl<T, const N: usize> StackRing<T, N> {
 
         // Publishes `head` past every item moved out, even if the handler
         // unwinds (INV-DROP-03).
-        let mut consumed = ConsumedHead::new(&self.head, head);
+        let mut consumed = ConsumedHead::new(&self.head, head, None);
 
         while consumed.pos() != tail {
             let pos = consumed.pos();
@@ -740,7 +740,7 @@ impl<T, const N: usize> StackRing<T, N> {
         let end = head.wrapping_add(to_consume as u64);
         // Publishes `head` past every item moved out, even if the handler
         // unwinds (INV-DROP-03).
-        let mut consumed = ConsumedHead::new(&self.head, head);
+        let mut consumed = ConsumedHead::new(&self.head, head, None);
 
         while consumed.pos() != end {
             let pos = consumed.pos();

@@ -246,7 +246,9 @@ Each item is dropped exactly once:
 - Either by `Ring::drop()` (unconsumed items)
 - Or by consumption (handler receives ownership)
 
-This must hold when the handler, or `T::drop`, panics. A consume loop moves each item out of its slot before it runs user code, so `head` must already be past that slot if the user code unwinds. Otherwise `Ring::drop()` or the next consume treats the moved-out items as live and drops or delivers them again.
+This must hold when the handler, or `T::drop` of an item being consumed, panics inside a consume loop. A consume loop moves each item out of its slot before it runs user code, so `head` must already be past that slot if the user code unwinds. Otherwise `Ring::drop()` or the next consume treats the moved-out items as live and drops or delivers them again.
+
+The ring destructors give a weaker guarantee. If `T::drop` panics while `Ring::drop()` or `StackRing::drop()` drops the unconsumed items, the items after it are leaked: never dropped twice, but never dropped at all. If that destructor already runs during an unwind, the second panic aborts the process.
 
 **Enforced by**: every consume loop (`Ring::consume_batch*` / `consume_up_to*`, `StackRing::consume_batch*` / `consume_up_to`) tracks its position in a `ConsumedHead` guard (`ring.rs`). The loop advances the guard after it moves an item out and before it calls the handler, and the guard's `Drop` stores `head` with `Release`, on a normal exit and on unwind alike.
 
