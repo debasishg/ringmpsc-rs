@@ -55,6 +55,7 @@ use crate::invariants::{
 
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
+use crate::ring::ConsumedHead;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 // =============================================================================
@@ -641,10 +642,13 @@ impl<T, const N: usize> StackRing<T, N> {
             return 0;
         }
 
-        let mut pos = head;
+        // Publishes `head` past every item moved out, even if the handler
+        // unwinds (INV-DROP-03).
+        let mut consumed = ConsumedHead::new(&self.head, head);
 
         // Process all available items (no atomics in loop!)
-        while pos != tail {
+        while consumed.pos() != tail {
+            let pos = consumed.pos();
             // INV-INIT-01: Verify we're reading from initialized range
             debug_assert_initialized_read!(pos, head, tail);
 
@@ -653,13 +657,14 @@ impl<T, const N: usize> StackRing<T, N> {
             // The Acquire load on tail synchronizes with that Release
             // (INV-INIT-01). idx is masked by N - 1, so idx < N (INV-MEM-02).
             let item = self.slot_ptr(idx).read();
+            // The item has left the ring; count it before user code can unwind.
+            consumed.advance();
             handler(&item);
             // `item` is dropped here
-            pos = pos.wrapping_add(1);
         }
 
-        // Single atomic update for entire batch
-        self.head.store(tail, Ordering::Release);
+        // Single atomic update for entire batch: `consumed.pos() == tail`.
+        drop(consumed);
 
         avail
     }
@@ -685,9 +690,12 @@ impl<T, const N: usize> StackRing<T, N> {
             return 0;
         }
 
-        let mut pos = head;
+        // Publishes `head` past every item moved out, even if the handler
+        // unwinds (INV-DROP-03).
+        let mut consumed = ConsumedHead::new(&self.head, head);
 
-        while pos != tail {
+        while consumed.pos() != tail {
+            let pos = consumed.pos();
             // INV-INIT-01: Verify we're reading from initialized range
             debug_assert_initialized_read!(pos, head, tail);
 
@@ -695,13 +703,15 @@ impl<T, const N: usize> StackRing<T, N> {
             // Safety: idx < N (INV-MEM-02) [lean: slot_index_spec]; pos is in
             // [head, tail), so the slot was written and published by the producer
             // and the Acquire load of tail synchronizes with it (INV-INIT-01).
-            // Reading moves the item out; head advances past it after the loop.
+            // Reading moves the item out; `consumed` publishes head past it
+            // before any user code runs, even on unwind (INV-DROP-03).
             let item = self.slot_ptr(idx).read();
+            consumed.advance();
             handler(item);
-            pos = pos.wrapping_add(1);
         }
 
-        self.head.store(tail, Ordering::Release);
+        // `consumed.pos() == tail`.
+        drop(consumed);
 
         avail
     }
@@ -728,9 +738,12 @@ impl<T, const N: usize> StackRing<T, N> {
 
         let to_consume = crate::window::consume_count(avail, max);
         let end = head.wrapping_add(to_consume as u64);
-        let mut pos = head;
+        // Publishes `head` past every item moved out, even if the handler
+        // unwinds (INV-DROP-03).
+        let mut consumed = ConsumedHead::new(&self.head, head);
 
-        while pos != end {
+        while consumed.pos() != end {
+            let pos = consumed.pos();
             // INV-INIT-01: Verify we're reading from initialized range
             debug_assert_initialized_read!(pos, head, tail);
 
@@ -738,13 +751,15 @@ impl<T, const N: usize> StackRing<T, N> {
             // Safety: idx < N (INV-MEM-02) [lean: slot_index_spec]; pos is in
             // [head, tail), so the slot was written and published by the producer
             // and the Acquire load of tail synchronizes with it (INV-INIT-01).
-            // Reading moves the item out; head advances past it after the loop.
+            // Reading moves the item out; `consumed` publishes head past it
+            // before any user code runs, even on unwind (INV-DROP-03).
             let item = self.slot_ptr(idx).read();
+            consumed.advance();
             handler(&item);
-            pos = pos.wrapping_add(1);
         }
 
-        self.head.store(end, Ordering::Release);
+        // `consumed.pos() == end`.
+        drop(consumed);
 
         to_consume
     }
