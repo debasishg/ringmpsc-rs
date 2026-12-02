@@ -291,7 +291,10 @@ impl<T, const N: usize, const P: usize> StackChannel<T, N, P> {
         if self.consumer_taken.swap(true, Ordering::Acquire) {
             return Err(StackChannelError::ConsumerTaken);
         }
-        Ok(StackConsumer { channel: self })
+        Ok(StackConsumer {
+            channel: self,
+            next_start: 0,
+        })
     }
 
     /// Get a reference to a specific producer's ring.
@@ -375,6 +378,9 @@ impl<T, const N: usize, const P: usize> Default for StackChannel<T, N, P> {
 /// ```
 pub struct StackConsumer<'a, T, const N: usize, const P: usize> {
     channel: &'a StackChannel<T, N, P>,
+    /// Ring that the next `consume_all_up_to` call drains first; see
+    /// [`Consumer`](crate::Consumer)'s field of the same name (#60).
+    next_start: usize,
 }
 
 impl<T, const N: usize, const P: usize> StackConsumer<'_, T, N, P> {
@@ -470,7 +476,9 @@ impl<T, const N: usize, const P: usize> StackConsumer<'_, T, N, P> {
     /// Consume up to `max_total` items from all producers.
     ///
     /// Useful for real-world processing to limit batch size and avoid
-    /// long pauses. Prefers earlier producers (ring 0, then 1, etc.).
+    /// long pauses. Each call starts one ring later than the call before
+    /// (ring 0, then 1, and so on, wrapping), so when `max_total` runs out
+    /// before every ring is drained, no ring is always last.
     ///
     /// # Example
     ///
@@ -487,13 +495,15 @@ impl<T, const N: usize, const P: usize> StackConsumer<'_, T, N, P> {
     {
         let count = self.channel.registry.count();
         let mut total = 0;
+        let Some(start) = crate::channel::rotate_start(&mut self.next_start, count) else {
+            return 0;
+        };
 
-        // The index feeds only the debug-build FIFO check (INV-CH-03).
-        #[cfg_attr(not(debug_assertions), allow(clippy::unused_enumerate_index, unused_variables))]
-        for (producer_id, ring) in self.channel.rings[..count].iter().enumerate() {
+        for producer_id in (start..count).chain(0..start) {
             if total >= max_total {
                 break;
             }
+            let ring = &self.channel.rings[producer_id];
             let remaining = max_total - total;
             // SAFETY: as in `consume_all`.
             let consumed = unsafe { ring.consume_up_to(remaining, &mut handler) };
@@ -768,6 +778,33 @@ pub type StackChannel16K4P<T> = StackChannel<T, 16384, 4>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As the heap channel's test: successive `consume_all_up_to` calls start
+    /// at successive rings, so producer 1 is served while producer 0 is
+    /// still backed up (#60).
+    #[test]
+    fn consume_all_up_to_rotates_start_ring() {
+        let channel = StackChannel::<u64, 16, 2>::new();
+        let p0 = channel.register().expect("producer 0");
+        let p1 = channel.register().expect("producer 1");
+        for v in 0..8 {
+            assert!(p0.push(v));
+        }
+        for v in 100..104 {
+            assert!(p1.push(v));
+        }
+
+        let mut consumer = channel.consumer().expect("take the consumer");
+        let mut seen = Vec::new();
+        assert_eq!(consumer.consume_all_up_to(2, |v| seen.push(*v)), 2);
+        assert_eq!(seen, vec![0, 1]);
+        seen.clear();
+        assert_eq!(consumer.consume_all_up_to(2, |v| seen.push(*v)), 2);
+        assert_eq!(seen, vec![100, 101], "the second call starts at ring 1");
+        seen.clear();
+        assert_eq!(consumer.consume_all_up_to(100, |v| seen.push(*v)), 8);
+        assert_eq!(seen, vec![2, 3, 4, 5, 6, 7, 102, 103]);
+    }
 
     #[test]
     fn test_basic_single_producer() {

@@ -114,15 +114,13 @@ impl<T> std::ops::DerefMut for CacheAligned<T> {
 /// │ Producer hot (128B aligned)                                        │
 /// │   tail: AtomicU64          ← Producer writes, Consumer reads       │
 /// │   cached_head: u64         ← Producer-local cache                  │
+/// │   closed: AtomicBool       ← Producer reads on every reserve       │
 /// ├────────────────────────────────────────────────────────────────────┤
 /// │ Consumer hot (128B aligned)                                        │
 /// │   head: AtomicU64          ← Consumer writes, Producer reads       │
 /// │   cached_tail: u64         ← Consumer-local cache                  │
 /// ├────────────────────────────────────────────────────────────────────┤
-/// │ Cold state                                                         │
-/// │   closed: AtomicBool                                               │
-/// ├────────────────────────────────────────────────────────────────────┤
-/// │ Data buffer (inline, no pointer indirection)                       │
+/// │ Data buffer (128B aligned, inline, no pointer indirection)         │
 /// │   [UnsafeCell<MaybeUninit<T>>; N]                                  │
 /// └────────────────────────────────────────────────────────────────────┘
 /// ```
@@ -182,22 +180,23 @@ pub struct StackRing<T, const N: usize> {
     tail: CacheAligned<AtomicU64>,
     /// Producer's cached view of head (avoids cross-core reads)
     cached_head: UnsafeCell<u64>,
+    /// Whether the ring is closed. Read by the producer on every `reserve`,
+    /// so it shares the producer's block, not the consumer's (#48).
+    closed: AtomicBool,
 
-    // === CONSUMER HOT === (128-byte aligned)  
+    // === CONSUMER HOT === (128-byte aligned)
     /// Head sequence number (written by consumer, read by producer)
     head: CacheAligned<AtomicU64>,
     /// Consumer's cached view of tail (avoids cross-core reads)
     cached_tail: UnsafeCell<u64>,
 
-    // === COLD STATE ===
-    /// Whether the ring is closed
-    closed: AtomicBool,
-
-    // === DATA BUFFER === (inline, no heap allocation)
+    // === DATA BUFFER === (inline, no heap allocation; 128-byte aligned)
     /// The ring buffer storage, embedded directly in the struct.
     /// Uses `UnsafeCell<MaybeUninit<T>>` for interior mutability without
-    /// requiring `T: Default`.
-    buffer: [UnsafeCell<MaybeUninit<T>>; N],
+    /// requiring `T: Default`. Aligned to 128 bytes so it starts on its own
+    /// cache line, apart from `cached_tail`, and so vector loads and stores
+    /// over the slots don't straddle cache lines (#60, #48).
+    buffer: CacheAligned<[UnsafeCell<MaybeUninit<T>>; N]>,
 }
 
 // Safety: StackRing is Send + Sync as long as T is Send.
@@ -246,12 +245,12 @@ impl<T, const N: usize> StackRing<T, N> {
         Self {
             tail: CacheAligned::new(AtomicU64::new(0)),
             cached_head: UnsafeCell::new(0),
+            closed: AtomicBool::new(false),
             head: CacheAligned::new(AtomicU64::new(0)),
             cached_tail: UnsafeCell::new(0),
-            closed: AtomicBool::new(false),
             // SAFETY: MaybeUninit<T> does not require initialization
             // This is the standard pattern for const-initializing arrays of MaybeUninit
-            buffer: unsafe { MaybeUninit::uninit().assume_init() },
+            buffer: CacheAligned::new(unsafe { MaybeUninit::uninit().assume_init() }),
         }
     }
 
@@ -277,7 +276,7 @@ impl<T, const N: usize> StackRing<T, N> {
     #[inline]
     unsafe fn slot_ptr(&self, idx: usize) -> *mut T {
         debug_assert_slot_in_bounds!(idx, N);
-        let buffer = (&raw const self.buffer).cast::<UnsafeCell<MaybeUninit<T>>>();
+        let buffer = (&raw const self.buffer.value).cast::<UnsafeCell<MaybeUninit<T>>>();
         // Safety: `idx < N` per the precondition, so `add` stays inside the
         // `N`-element buffer array (INV-MEM-02: indices are masked by N - 1).
         unsafe { UnsafeCell::raw_get(buffer.add(idx)).cast::<T>() }
@@ -642,30 +641,10 @@ impl<T, const N: usize> StackRing<T, N> {
             return 0;
         }
 
-        // Publishes `head` past every item moved out, even if the handler
-        // unwinds (INV-DROP-03).
-        let mut consumed = ConsumedHead::new(&self.head, head, None);
-
-        // Process all available items (no atomics in loop!)
-        while consumed.pos() != tail {
-            let pos = consumed.pos();
-            // INV-INIT-01: Verify we're reading from initialized range
-            debug_assert_initialized_read!(pos, head, tail);
-
-            let idx = crate::window::slot_index(pos, Self::MASK);
-            // SAFETY: Item was written by producer and published via Release.
-            // The Acquire load on tail synchronizes with that Release
-            // (INV-INIT-01). idx is masked by N - 1, so idx < N (INV-MEM-02).
-            let item = self.slot_ptr(idx).read();
-            // The item has left the ring; count it before user code can unwind.
-            consumed.advance();
-            handler(&item);
-            // `item` is dropped here
-        }
-
-        // Single atomic update for entire batch: `consumed.pos() == tail`.
-        drop(consumed);
-
+        // Safety: the caller follows the consumer contract, and `[head, tail)`
+        // was published by the producer: the Acquire load of `tail` above
+        // synchronizes with its Release store (INV-INIT-01).
+        unsafe { self.drain(head, tail, |item| handler(&item)) };
         avail
     }
 
@@ -690,29 +669,10 @@ impl<T, const N: usize> StackRing<T, N> {
             return 0;
         }
 
-        // Publishes `head` past every item moved out, even if the handler
-        // unwinds (INV-DROP-03).
-        let mut consumed = ConsumedHead::new(&self.head, head, None);
-
-        while consumed.pos() != tail {
-            let pos = consumed.pos();
-            // INV-INIT-01: Verify we're reading from initialized range
-            debug_assert_initialized_read!(pos, head, tail);
-
-            let idx = crate::window::slot_index(pos, Self::MASK);
-            // Safety: idx < N (INV-MEM-02) [lean: slot_index_spec]; pos is in
-            // [head, tail), so the slot was written and published by the producer
-            // and the Acquire load of tail synchronizes with it (INV-INIT-01).
-            // Reading moves the item out; `consumed` publishes head past it
-            // before any user code runs, even on unwind (INV-DROP-03).
-            let item = self.slot_ptr(idx).read();
-            consumed.advance();
-            handler(item);
-        }
-
-        // `consumed.pos() == tail`.
-        drop(consumed);
-
+        // Safety: the caller follows the consumer contract, and `[head, tail)`
+        // was published by the producer: the Acquire load of `tail` above
+        // synchronizes with its Release store (INV-INIT-01).
+        unsafe { self.drain(head, tail, &mut handler) };
         avail
     }
 
@@ -738,30 +698,61 @@ impl<T, const N: usize> StackRing<T, N> {
 
         let to_consume = crate::window::consume_count(avail, max);
         let end = head.wrapping_add(to_consume as u64);
-        // Publishes `head` past every item moved out, even if the handler
-        // unwinds (INV-DROP-03).
+        // Safety: the caller follows the consumer contract, and `[head, end)`
+        // lies in `[head, tail)`, which the producer published: the Acquire
+        // load of `tail` above synchronizes with its Release store
+        // (INV-INIT-01).
+        unsafe { self.drain(head, end, |item| handler(&item)) };
+        to_consume
+    }
+
+    /// Moves the items in `[head, end)` out of the ring, in order, hands each
+    /// to `handler`, and publishes `head = end` with one Release store.
+    ///
+    /// As [`Ring`](crate::Ring)'s drain: the range is at most two contiguous
+    /// runs (to the end of the buffer, then from slot 0), each a counted loop
+    /// with no per-item masking, so the compiler can vectorize the copy (#60).
+    /// A [`ConsumedHead`] guard publishes `head` past every item moved out even
+    /// if `handler` or `T::drop` panics (INV-DROP-03).
+    ///
+    /// # Safety
+    ///
+    /// The caller follows the [consumer contract](StackRing#consumer-contract),
+    /// `head` is the ring's current `head`, and `[head, end)` lies within
+    /// `[head, tail)` for a `tail` this thread loaded with Acquire, so every
+    /// slot in it holds an item the producer published (INV-INIT-01).
+    #[inline]
+    unsafe fn drain<F>(&self, head: u64, end: u64, mut handler: F)
+    where
+        F: FnMut(T),
+    {
         let mut consumed = ConsumedHead::new(&self.head, head, None);
 
-        while consumed.pos() != end {
-            let pos = consumed.pos();
-            // INV-INIT-01: Verify we're reading from initialized range
-            debug_assert_initialized_read!(pos, head, tail);
-
-            let idx = crate::window::slot_index(pos, Self::MASK);
-            // Safety: idx < N (INV-MEM-02) [lean: slot_index_spec]; pos is in
-            // [head, tail), so the slot was written and published by the producer
-            // and the Acquire load of tail synchronizes with it (INV-INIT-01).
-            // Reading moves the item out; `consumed` publishes head past it
-            // before any user code runs, even on unwind (INV-DROP-03).
-            let item = self.slot_ptr(idx).read();
-            consumed.advance();
-            handler(&item);
+        // At most two iterations: `read_window` returns the run from
+        // `consumed.pos()` to `end` or to the end of the buffer, whichever
+        // comes first, and `None` once `consumed.pos() == end`.
+        while let Some((idx, len)) = crate::window::read_window(consumed.pos(), end, N) {
+            // Safety: `idx + len <= N` [lean: read_window_spec], so `idx < N`
+            // (INV-MEM-02); this thread is the consumer and `[head, end)` is
+            // published, per the caller (INV-INIT-01).
+            let run = unsafe { self.slot_ptr(idx) };
+            for k in 0..len {
+                // INV-INIT-01: Verify we're reading from initialized range
+                debug_assert_initialized_read!(consumed.pos(), head, end);
+                // Safety: `idx + k < idx + len <= N`, so `run.add(k)` stays in
+                // the buffer (INV-MEM-02) [lean: read_window_spec]; the slot's
+                // sequence number is in `[head, end)`, written and published
+                // by the producer (INV-INIT-01). Reading moves the item out;
+                // `consumed` advances past it before any user code runs, so
+                // it is never read or dropped again, even on unwind
+                // (INV-DROP-03).
+                let item = unsafe { run.add(k).read() };
+                consumed.advance();
+                handler(item);
+            }
         }
 
-        // `consumed.pos() == end`.
-        drop(consumed);
-
-        to_consume
+        // Dropping `consumed` stores `head = end` (Release).
     }
 }
 
@@ -816,6 +807,40 @@ pub type StackRing64K<T> = StackRing<T, 65536>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The buffer starts on its own 128-byte block, and `closed` sits in the
+    /// producer's block, away from the consumer's `cached_tail` (#48, #60).
+    #[test]
+    fn layout_keeps_buffer_aligned_and_closed_with_producer() {
+        use std::mem::offset_of;
+
+        fn check<T, const N: usize>() {
+            let block = |offset: usize| offset / 128;
+            let buffer = offset_of!(StackRing<T, N>, buffer);
+            assert_eq!(buffer % 128, 0, "buffer is 128-byte aligned");
+            assert_eq!(
+                block(offset_of!(StackRing<T, N>, closed)),
+                block(offset_of!(StackRing<T, N>, cached_head)),
+                "closed shares the producer's block"
+            );
+            assert_ne!(
+                block(offset_of!(StackRing<T, N>, cached_tail)),
+                block(buffer),
+                "the consumer's cached_tail does not share the buffer's first line"
+            );
+            assert!(offset_of!(StackRing<T, N>, closed) < offset_of!(StackRing<T, N>, head));
+
+            let ring = Box::new(StackRing::<T, N>::new());
+            // Safety: 0 < N; the pointer is only compared, never dereferenced.
+            let first = unsafe { ring.slot_ptr(0) };
+            assert_eq!(first as usize % 128, 0, "slot 0 is 128-byte aligned in memory");
+        }
+
+        check::<u8, 16>();
+        check::<u32, 64>();
+        check::<u64, 4096>();
+        check::<[u8; 3], 8>();
+    }
 
     #[test]
     fn test_capacity_must_be_power_of_two() {

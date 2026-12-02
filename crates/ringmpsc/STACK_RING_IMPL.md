@@ -25,21 +25,24 @@ A standalone single-producer single-consumer ring buffer with compile-time capac
 ```rust
 #[repr(C)]
 pub struct StackRing<T, const N: usize> {
-    // === Producer hot path (cache line 1) ===
-    tail: AtomicU64,
+    // === Producer hot path (128-byte aligned) ===
+    tail: CacheAligned<AtomicU64>,
     cached_head: UnsafeCell<u64>,
+    closed: AtomicBool, // read by the producer on every reserve
 
-    // === Consumer hot path (cache line 2) ===
-    head: CacheLinePadded<AtomicU64>,
+    // === Consumer hot path (128-byte aligned) ===
+    head: CacheAligned<AtomicU64>,
     cached_tail: UnsafeCell<u64>,
 
-    // === Cold state ===
-    closed: AtomicBool,
-
-    // === Buffer (inline, no pointer indirection) ===
-    buffer: [UnsafeCell<MaybeUninit<T>>; N],
+    // === Buffer (128-byte aligned, inline, no pointer indirection) ===
+    buffer: CacheAligned<[UnsafeCell<MaybeUninit<T>>; N]>,
 }
 ```
+
+`closed` sits with the producer, its hot reader, rather than on the line the
+consumer writes `cached_tail` to (#48). The buffer starts on its own 128-byte
+block, so the consumer's writes don't share a line with slot 0, and vector
+loads and stores over the slots don't straddle cache lines (#60).
 
 **Key differences from `Ring<T>`:**
 

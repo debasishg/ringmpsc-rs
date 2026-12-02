@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::atomic::AtomicU64;
 use std::cell::Cell;
 use std::marker::PhantomData;
+use std::ptr::NonNull;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -135,6 +136,7 @@ impl<T, A: BufferAllocator> Channel<T, A> {
 
         Ok(Producer {
             channel: Arc::clone(&self.inner),
+            ring: NonNull::from(&self.inner.rings[id]),
             id,
             _not_sync: PhantomData,
         })
@@ -169,6 +171,7 @@ impl<T, A: BufferAllocator> Channel<T, A> {
         }
         Ok(Consumer {
             inner: Arc::clone(&self.inner),
+            next_start: 0,
         })
     }
 
@@ -302,6 +305,10 @@ unsafe impl<T: Send, A: BufferAllocator> Sync for Channel<T, A> {}
 /// ```
 pub struct Consumer<T, A: BufferAllocator = HeapAllocator> {
     inner: Arc<ChannelInner<T, A>>,
+    /// Ring that the next `consume_all_up_to*` call drains first. It moves
+    /// one ring per call, so a busy low-id producer cannot starve the others
+    /// when `max_total` runs out (#60).
+    next_start: usize,
 }
 
 impl<T, A: BufferAllocator> Consumer<T, A> {
@@ -369,7 +376,10 @@ impl<T, A: BufferAllocator> Consumer<T, A> {
     /// Consume up to `max_total` items from all producers.
     ///
     /// Useful for real-world processing to limit batch size and avoid long pauses.
-    /// Prefers earlier rings (producer 0, then 1, etc.).
+    /// Each call starts one ring later than the call before (producer 0, then
+    /// 1, and so on, wrapping), so when `max_total` runs out before every ring
+    /// is drained, no ring is always last. Items from one producer still
+    /// arrive in order (INV-CH-03).
     ///
     /// # When to Use
     ///
@@ -384,13 +394,15 @@ impl<T, A: BufferAllocator> Consumer<T, A> {
     {
         let mut total = 0;
         let count = self.inner.registry.count();
+        let Some(start) = rotate_start(&mut self.next_start, count) else {
+            return 0;
+        };
 
-        // The index feeds only the debug-build FIFO check (INV-CH-03).
-        #[cfg_attr(not(debug_assertions), allow(clippy::unused_enumerate_index))]
-        for (_producer_id, ring) in self.inner.rings[..count].iter().enumerate() {
+        for producer_id in (start..count).chain(0..start) {
             if total >= max_total {
                 break;
             }
+            let ring = &self.inner.rings[producer_id];
             let remaining = max_total - total;
             // SAFETY: `&mut self` is exclusive and a channel has at most one
             // `Consumer`, so no other consumer call on this ring can be running.
@@ -399,10 +411,10 @@ impl<T, A: BufferAllocator> Consumer<T, A> {
             // INV-CH-03: Verify per-producer FIFO by tracking cumulative count
             #[cfg(debug_assertions)]
             {
-                let old_count = self.inner.consumed_counts[_producer_id].load(Ordering::Relaxed);
+                let old_count = self.inner.consumed_counts[producer_id].load(Ordering::Relaxed);
                 let new_count = old_count + consumed as u64;
-                debug_assert_fifo_count!(_producer_id, old_count, new_count);
-                self.inner.consumed_counts[_producer_id].store(new_count, Ordering::Relaxed);
+                debug_assert_fifo_count!(producer_id, old_count, new_count);
+                self.inner.consumed_counts[producer_id].store(new_count, Ordering::Relaxed);
             }
 
             total += consumed;
@@ -461,20 +473,23 @@ impl<T, A: BufferAllocator> Consumer<T, A> {
     ///
     /// Similar to `consume_all_up_to`, but the handler receives ownership of each
     /// item instead of a reference. This is more efficient when you need to move
-    /// items (e.g., into a collection) since it avoids cloning.
+    /// items (e.g., into a collection) since it avoids cloning. Rotates its
+    /// starting ring the same way.
     pub fn consume_all_up_to_owned<F>(&mut self, max_total: usize, mut handler: F) -> usize
     where
         F: FnMut(T),
     {
         let mut total = 0;
         let count = self.inner.registry.count();
+        let Some(start) = rotate_start(&mut self.next_start, count) else {
+            return 0;
+        };
 
-        // The index feeds only the debug-build FIFO check (INV-CH-03).
-        #[cfg_attr(not(debug_assertions), allow(clippy::unused_enumerate_index))]
-        for (_producer_id, ring) in self.inner.rings[..count].iter().enumerate() {
+        for producer_id in (start..count).chain(0..start) {
             if total >= max_total {
                 break;
             }
+            let ring = &self.inner.rings[producer_id];
             let remaining = max_total - total;
             // SAFETY: `&mut self` is exclusive and a channel has at most one
             // `Consumer`, so no other consumer call on this ring can be running.
@@ -483,10 +498,10 @@ impl<T, A: BufferAllocator> Consumer<T, A> {
             // INV-CH-03: Verify per-producer FIFO by tracking cumulative count
             #[cfg(debug_assertions)]
             {
-                let old_count = self.inner.consumed_counts[_producer_id].load(Ordering::Relaxed);
+                let old_count = self.inner.consumed_counts[producer_id].load(Ordering::Relaxed);
                 let new_count = old_count + consumed as u64;
-                debug_assert_fifo_count!(_producer_id, old_count, new_count);
-                self.inner.consumed_counts[_producer_id].store(new_count, Ordering::Relaxed);
+                debug_assert_fifo_count!(producer_id, old_count, new_count);
+                self.inner.consumed_counts[producer_id].store(new_count, Ordering::Relaxed);
             }
 
             total += consumed;
@@ -494,6 +509,22 @@ impl<T, A: BufferAllocator> Consumer<T, A> {
 
         total
     }
+}
+
+/// The ring a `consume_all_up_to*` call drains first, given `count`
+/// registered rings, and moves `next` on by one for the following call.
+/// `None` when no ring is registered.
+///
+/// `count` only grows while a channel is open, so `next` may lag behind it;
+/// reducing modulo `count` keeps the start in range either way.
+#[inline]
+pub(crate) fn rotate_start(next: &mut usize, count: usize) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let start = *next % count;
+    *next = if start + 1 == count { 0 } else { start + 1 };
+    Some(start)
 }
 
 impl<T, A: BufferAllocator> Drop for Consumer<T, A> {
@@ -535,13 +566,30 @@ impl<T, A: BufferAllocator> Drop for Consumer<T, A> {
 ///     .expect("producer thread");
 /// ```
 pub struct Producer<T, A: BufferAllocator = HeapAllocator> {
+    /// Owns a share of the channel, which keeps `ring` valid.
+    #[expect(dead_code, reason = "keeps the channel, and so `ring`, alive")]
     channel: Arc<ChannelInner<T, A>>,
+    /// `&channel.rings[id]`, resolved once at registration so each producer
+    /// call skips the `Arc` → `Vec` → bounds check → index chain (#60).
+    /// Valid for as long as `channel` is: `rings` is filled in `new_in` and
+    /// never pushed to, resized or moved afterwards (INV-MEM-03), and the
+    /// `Arc` above keeps it alive.
+    ring: NonNull<Ring<T, A>>,
     id: usize,
     /// `Cell<()>` is `!Sync`, which makes `Producer` `!Sync` (INV-SW-01).
     _not_sync: PhantomData<Cell<()>>,
 }
 
 impl<T, A: BufferAllocator> Producer<T, A> {
+    /// This producer's ring.
+    #[inline]
+    fn ring(&self) -> &Ring<T, A> {
+        // Safety: `ring` points into `self.channel.rings`, which this
+        // producer's `Arc` keeps alive and which never reallocates after
+        // construction (INV-MEM-03). Only shared references to it exist.
+        unsafe { self.ring.as_ref() }
+    }
+
     /// Get the producer's ID.
     #[inline]
     #[must_use] 
@@ -599,7 +647,7 @@ impl<T, A: BufferAllocator> Producer<T, A> {
         // `Clone`; INV-CH-01), so no other reservation on that ring can be
         // outstanding. `Producer` is not `Sync`, so every producer call on the
         // ring stays on the thread that owns it (INV-SW-01).
-        unsafe { self.channel.rings[self.id].reserve_shared(n) }
+        unsafe { self.ring().reserve_shared(n) }
     }
 
     /// Reserve with adaptive backoff. Spins, yields, then gives up.
@@ -611,7 +659,7 @@ impl<T, A: BufferAllocator> Producer<T, A> {
         // SAFETY: as in `reserve`: `&mut self` is exclusive, this is the
         // ring's only producer (INV-CH-01), and its calls stay on one thread
         // (INV-SW-01).
-        unsafe { self.channel.rings[self.id].reserve_with_backoff_shared(n) }
+        unsafe { self.ring().reserve_with_backoff_shared(n) }
     }
 
     /// Send a single item (convenience).
@@ -636,7 +684,7 @@ impl<T, A: BufferAllocator> Producer<T, A> {
         // this ring: ids are unique per `register()`, `Producer` is not
         // `Clone`, and `Channel::get_ring` hands out `&Ring`, which can
         // neither reserve nor consume (INV-CH-01).
-        unsafe { self.channel.rings[self.id].push_shared(item) }
+        unsafe { self.ring().push_shared(item) }
     }
 
     /// Batch send: copies `items` in order and returns how many it sent.
@@ -655,20 +703,20 @@ impl<T, A: BufferAllocator> Producer<T, A> {
         // SAFETY: as in `push`: no `Reservation` can be alive while `&self` is
         // usable, this is the ring's only producer (INV-CH-01), and `Producer`
         // is not `Sync`, so its calls stay on one thread (INV-SW-01).
-        unsafe { self.channel.rings[self.id].send_shared(items) }
+        unsafe { self.ring().send_shared(items) }
     }
 
     /// Close the producer's ring.
     #[inline]
     pub fn close(&self) {
-        self.channel.rings[self.id].close();
+        self.ring().close();
     }
 
     /// Returns true if the producer's ring is closed.
     #[inline]
     #[must_use] 
     pub fn is_closed(&self) -> bool {
-        self.channel.rings[self.id].is_closed()
+        self.ring().is_closed()
     }
 }
 
@@ -680,11 +728,54 @@ impl<T, A: BufferAllocator> Producer<T, A> {
 // its ring with it, so the ring still has one producer (INV-SW-01,
 // INV-CH-01). Items of type T cross threads, so T must be Send.
 // BufferAllocator requires Send + Sync. Producer is deliberately not Sync.
+// The cached `ring` pointer points into the `Arc`-owned channel, which is
+// shared across threads already, so it stays valid after the move.
 unsafe impl<T: Send, A: BufferAllocator> Send for Producer<T, A> {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotate_start_cycles_and_tracks_growth() {
+        let mut next = 0;
+        assert_eq!(rotate_start(&mut next, 0), None);
+        let starts: Vec<usize> = (0..5).filter_map(|_| rotate_start(&mut next, 3)).collect();
+        assert_eq!(starts, vec![0, 1, 2, 0, 1]);
+        // More rings registered: the rotation continues from where it was.
+        assert_eq!(rotate_start(&mut next, 4), Some(2));
+        assert_eq!(rotate_start(&mut next, 4), Some(3));
+        assert_eq!(rotate_start(&mut next, 4), Some(0));
+    }
+
+    /// With `max_total` smaller than the backlog, a busy producer 0 must not
+    /// starve producer 1: successive calls start at successive rings (#60).
+    #[test]
+    fn consume_all_up_to_rotates_start_ring() {
+        let ch = Channel::<u64>::new(Config::new(4, 2, false));
+        let p0 = ch.register().expect("producer 0");
+        let p1 = ch.register().expect("producer 1");
+        assert_eq!(p0.send(&[0, 1, 2, 3, 4, 5, 6, 7]), 8);
+        assert_eq!(p1.send(&[100, 101, 102, 103]), 4);
+
+        let mut consumer = ch.consumer().expect("take the consumer");
+        let mut first = Vec::new();
+        assert_eq!(consumer.consume_all_up_to(2, |v| first.push(*v)), 2);
+        assert_eq!(first, vec![0, 1]);
+
+        let mut second = Vec::new();
+        assert_eq!(consumer.consume_all_up_to_owned(2, |v| second.push(v)), 2);
+        assert_eq!(second, vec![100, 101], "the second call starts at ring 1");
+
+        let mut third = Vec::new();
+        assert_eq!(consumer.consume_all_up_to(3, |v| third.push(*v)), 3);
+        assert_eq!(third, vec![2, 3, 4], "back to ring 0, still in order");
+
+        // Ring 1 then ring 0: per-producer order holds across calls.
+        let mut rest = Vec::new();
+        assert_eq!(consumer.consume_all_up_to(100, |v| rest.push(*v)), 5);
+        assert_eq!(rest, vec![102, 103, 5, 6, 7]);
+    }
 
     #[test]
     fn test_channel_multi_producer() {
