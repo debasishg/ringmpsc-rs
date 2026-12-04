@@ -149,6 +149,19 @@ Ranges: heap SPSC 7.43–8.81, stack SPSC 9.17–10.99, heap 2P 6.74–7.70 Gele
 
 #68 sped up the stack cases: SPSC by 77% (6.21 → 10.98 Gelem/s), 2P by 25%, 4P by 13% and 8P by 8%, measured against `d72909e` in alternating runs. The stack ring's drain now vectorizes even when a batch wraps the end of the buffer, and the buffer starts on its own 128-byte line, apart from the consumer's cached tail. The heap rows changed by less than their run-to-run spread. The stack ring is now ahead for SPSC and 2P and level with heap at 4P, although its cases still write one slot at a time while the heap ones write with the vectorizable `Reservation::extend` (see the note under the M1 table). In April the stack ring led everywhere (9.39 vs 3.83 Gelem/s at 4P); in the `17d996b` run heap led in every row.
 
+#### Drain (`--features stack-ring --bench drain`)
+
+Single-thread `consume_batch` of a full 4096-slot ring of `u32`, summing the items; only the drain is timed. In the "wraps" rows every batch crosses the end of the buffer. `d72909e` ran the same bench file.
+
+| Ring | Batch | `d72909e` | #68 |
+|------|-------|-----------|-----|
+| Heap | aligned | 6.53 Gelem/s | 34.01 Gelem/s |
+| Heap | wraps | 6.48 Gelem/s | 32.84 Gelem/s |
+| Stack | aligned | 33.73 Gelem/s | 33.62 Gelem/s |
+| Stack | wraps | 4.47 Gelem/s | 32.06 Gelem/s |
+
+Before #68 only the stack ring's unwrapped batches vectorized; now every case runs at 32–34 Gelem/s. The other benchmarks hide most of this because their consumers do little with each item.
+
 #### Allocator (`--bench allocator`)
 
 | Benchmark | Heap | Aligned 128 |

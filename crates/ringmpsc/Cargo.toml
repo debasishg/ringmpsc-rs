@@ -60,6 +60,11 @@ required-features = ["stack-ring"]
 name = "allocator"
 harness = false
 
+# Heap cases always; the stack cases need `--features stack-ring`.
+[[bench]]
+name = "drain"
+harness = false
+
 [[bin]]
 name = "bench_final"
 path = "bin/bench_final.rs"
