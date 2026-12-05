@@ -205,12 +205,34 @@ fn bench_contention(c: &mut Criterion) {
     group.finish();
 }
 
+/// What counting costs (#60): SPSC with small reservations, where the
+/// per-commit and per-drain counter updates are a large share of the work,
+/// with `enable_metrics` off and on.
+fn bench_metrics(c: &mut Criterion) {
+    let mut group = c.benchmark_group("metrics");
+    let msgs = 2_000_000u64;
+    group.throughput(Throughput::Elements(msgs));
+
+    for batch in [32usize, 1] {
+        for enabled in [false, true] {
+            let id = format!("batch_{batch}/{}", if enabled { "on" } else { "off" });
+            group.bench_function(id, |b| {
+                let config = Config::new(16, 1, enabled);
+                b.iter_custom(|iters| time_u32_rounds(iters, config, 1, msgs, batch, None));
+            });
+        }
+    }
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_spsc,
     bench_mpsc,
     bench_batch_sizes,
     bench_zero_copy,
-    bench_contention
+    bench_contention,
+    bench_metrics
 );
 criterion_main!(benches);

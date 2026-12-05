@@ -236,7 +236,6 @@ impl<T, A: BufferAllocator> Channel<T, A> {
             m.messages_received += rm.messages_received;
             m.batches_sent += rm.batches_sent;
             m.batches_received += rm.batches_received;
-            m.reserve_spins += rm.reserve_spins;
         }
 
         m

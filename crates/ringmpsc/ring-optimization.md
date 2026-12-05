@@ -355,7 +355,11 @@ The `reserve(n)` API reserves up to `n` slots in a single call. The producer can
 
 ### 6.3 Metrics Amortization
 
-When metrics are enabled, counts are batched: `add_messages_sent(n)` increments by the batch count, not called once per message. Since metrics use `Relaxed` ordering, they compile to a single `lock xadd` per batch, not per item.
+When metrics are enabled, counts are batched: `add_messages_sent(n)` increments by the batch count, not called once per message.
+
+Since #60 each add is also cheaper. Every counter has a single writer: the producer's counters are written only by the ring's producer (INV-SW-01) and the consumer's only by its consumer (INV-SW-02). So an add is a `Relaxed` load and a `Relaxed` store, not an atomic read-modify-write (`lock xadd` on x86, `ldadd` on aarch64). The producer's and the consumer's counters each sit on their own 128-byte line, apart from `config` and the buffer pointer. This only works with one writer per counter: two writers would lose counts, which `loom_counter_two_writers_lose_a_count` in `tests/loom_tests.rs` demonstrates.
+
+**Measured impact (M1, SPSC, 2M `u32`, metrics on):** 32-slot reservations 449 → 571 Melem/s, against 576 with metrics off; 1-slot reservations 13 → 36 Melem/s.
 
 ---
 
