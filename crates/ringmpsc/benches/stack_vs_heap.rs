@@ -65,7 +65,7 @@ fn bench_heap_single_thread(c: &mut Criterion) {
                 received += consumed as u64;
             }
 
-            assert_eq!(sum, expected_checksum(MSG_COUNT, 1, 1), "items lost or repeated");
+            assert_eq!(sum, expected_checksum(MSG_COUNT, 1), "items lost or repeated");
             received
         });
     });
@@ -112,7 +112,7 @@ fn bench_stack_single_thread(c: &mut Criterion) {
                 received += consumed as u64;
             }
 
-            assert_eq!(sum, expected_checksum(MSG_COUNT, 1, 1), "items lost or repeated");
+            assert_eq!(sum, expected_checksum(MSG_COUNT, 1), "items lost or repeated");
             received
         });
     });
@@ -160,7 +160,7 @@ fn bench_heap_spsc(c: &mut Criterion) {
                 let (time, total) =
                     timed_round(vec![producer], MSG_COUNT, || consumer.consume_all(|v| sum.add(*v)));
                 assert_eq!(total, MSG_COUNT, "producer stopped early");
-                assert_eq!(sum, expected_checksum(MSG_COUNT, 1, 1), "items lost or repeated");
+                assert_eq!(sum, expected_checksum(MSG_COUNT, 1), "items lost or repeated");
                 elapsed += time;
             }
             elapsed
@@ -217,7 +217,7 @@ fn bench_stack_spsc(c: &mut Criterion) {
                     unsafe { ring_ref.consume_batch(|v| sum.add(*v)) }
                 });
                 assert_eq!(total, MSG_COUNT, "producer stopped early");
-                assert_eq!(sum, expected_checksum(MSG_COUNT, 1, 1), "items lost or repeated");
+                assert_eq!(sum, expected_checksum(MSG_COUNT, 1), "items lost or repeated");
 
                 // Safety: ring_ptr came from Box::into_raw; timed_round joined the
                 // producer (INV-SW-01) and the consumer (INV-SW-02) loop has ended,
@@ -277,7 +277,7 @@ fn bench_stack_sizes(c: &mut Criterion) {
                         received += consumed as u64;
                     }
 
-                    assert_eq!(sum, expected_checksum(msg_count, 1, 1), "items lost or repeated");
+                    assert_eq!(sum, expected_checksum(msg_count, 1), "items lost or repeated");
                     received
                 });
             });
@@ -315,8 +315,10 @@ fn bench_heap_mpsc(c: &mut Criterion) {
                     let channel = Channel::<u32>::new(config);
 
                     let producers: Vec<_> = (0..num_producers)
-                        .map(|_| {
+                        .map(|k| {
                             let mut producer = channel.register().expect("register producer");
+                            // Disjoint value ranges (see `expected_checksum`).
+                            let base = k as u64 * msg_per_producer;
                             move || {
                                 let mut sent = 0u64;
                                 let mut backoff = Backoff::new();
@@ -324,7 +326,7 @@ fn bench_heap_mpsc(c: &mut Criterion) {
                                     let want = MPSC_BATCH.min((msg_per_producer - sent) as usize);
                                     if let Some(mut r) = producer.reserve(want) {
                                         let len = r.len();
-                                        r.extend((0..len).map(|i| (sent + i as u64) as u32));
+                                        r.extend((0..len).map(|i| (base + sent + i as u64) as u32));
                                         r.commit();
                                         sent += len as u64;
                                         backoff.reset();
@@ -344,7 +346,7 @@ fn bench_heap_mpsc(c: &mut Criterion) {
                     assert_eq!(total, MPSC_MSG_COUNT, "a producer stopped early");
                     assert_eq!(
                         sum,
-                        expected_checksum(msg_per_producer, num_producers as u64, 1),
+                        expected_checksum(MPSC_MSG_COUNT, 1),
                         "items lost or repeated"
                     );
                     elapsed += time;
@@ -376,8 +378,10 @@ fn bench_stack_mpsc<const P: usize>(c: &mut Criterion) {
                 let channel_ref: &'static StackChannel<u32, 65536, P> = unsafe { &*channel_ptr };
 
                 let producers: Vec<_> = (0..P)
-                    .map(|_| {
+                    .map(|k| {
                         let producer = channel_ref.register().expect("register producer");
+                        // Disjoint value ranges (see `expected_checksum`).
+                        let base = k as u64 * msg_per_producer;
                         move || {
                             let mut sent = 0u64;
                             let mut backoff = Backoff::new();
@@ -389,7 +393,7 @@ fn bench_stack_mpsc<const P: usize>(c: &mut Criterion) {
                                 unsafe {
                                     if let Some((ptr, len)) = producer.reserve(want) {
                                         for i in 0..len {
-                                            ptr.add(i).write((sent + i as u64) as u32);
+                                            ptr.add(i).write((base + sent + i as u64) as u32);
                                         }
                                         producer.commit(len);
                                         sent += len as u64;
@@ -410,7 +414,7 @@ fn bench_stack_mpsc<const P: usize>(c: &mut Criterion) {
                 assert_eq!(total, MPSC_MSG_COUNT, "a producer stopped early");
                 assert_eq!(
                     sum,
-                    expected_checksum(msg_per_producer, P as u64, 1),
+                    expected_checksum(MPSC_MSG_COUNT, 1),
                     "items lost or repeated"
                 );
                 // The consumer's Drop writes to the channel (it releases the

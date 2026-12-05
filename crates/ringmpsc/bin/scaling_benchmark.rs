@@ -21,8 +21,10 @@ fn benchmark_config(num_producers: usize) {
     let channel = Channel::<u32>::new(config);
 
     let producers: Vec<_> = (0..num_producers)
-        .map(|_| {
-            let mut producer = channel.register().expect("register producer");
+        .map(|k| {
+            let mut producer = channel.register().expect("fatal: register producer");
+            // Disjoint value ranges (see `expected_checksum`).
+            let base = k as u64 * MSG_PER_PRODUCER;
             move || {
                 let mut sent = 0u64;
                 let mut backoff = Backoff::new();
@@ -30,7 +32,7 @@ fn benchmark_config(num_producers: usize) {
                     let want = BATCH_SIZE.min((MSG_PER_PRODUCER - sent) as usize);
                     if let Some(mut r) = producer.reserve(want) {
                         let len = r.len();
-                        r.extend((0..len).map(|i| (sent + i as u64) as u32));
+                        r.extend((0..len).map(|i| (base + sent + i as u64) as u32));
                         sent += len as u64;
                         r.commit();
                         backoff.reset();
@@ -43,17 +45,13 @@ fn benchmark_config(num_producers: usize) {
         .collect();
 
     let total_messages = (num_producers as u64) * MSG_PER_PRODUCER;
-    let mut consumer = channel.consumer().expect("no other consumer exists");
+    let mut consumer = channel.consumer().expect("fatal: no other consumer exists");
     let mut sum = Checksum::default();
     let (duration, total) = timed_round(producers, total_messages, || {
         consumer.consume_all_up_to(BATCH_SIZE, |v| sum.add(*v))
     });
-    assert_eq!(total, total_messages, "a producer stopped early");
-    assert_eq!(
-        sum,
-        expected_checksum(MSG_PER_PRODUCER, num_producers as u64, 1),
-        "items lost or repeated"
-    );
+    assert_eq!(total, total_messages, "fatal: a producer stopped early");
+    assert_eq!(sum, expected_checksum(total_messages, 1), "fatal: items lost or repeated");
 
     let throughput = total_messages as f64 / duration.as_secs_f64();
     let per_producer = throughput / num_producers as f64;

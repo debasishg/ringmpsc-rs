@@ -19,15 +19,16 @@ use std::time::Duration;
 const MSG_PER_PRODUCER: u64 = 10_000_000; // 10M messages per producer
 const BATCH_SIZE: usize = 4096; // Batch size for zero-copy operations
 
-/// Sends `0..count` as `u32` in reservations of up to `batch` slots.
-fn produce_u32(mut producer: Producer<u32>, count: u64, batch: usize) {
+/// Sends `base..base + count` as `u32` in reservations of up to `batch`
+/// slots.
+fn produce_u32(mut producer: Producer<u32>, base: u64, count: u64, batch: usize) {
     let mut sent = 0u64;
     let mut backoff = Backoff::new();
     while sent < count {
         let want = batch.min((count - sent) as usize);
         if let Some(mut r) = producer.reserve(want) {
             let len = r.len();
-            r.extend((0..len).map(|i| (sent + i as u64) as u32));
+            r.extend((0..len).map(|i| (base + sent + i as u64) as u32));
             r.commit();
             sent += len as u64;
             backoff.reset();
@@ -53,9 +54,11 @@ fn time_u32_rounds(
     for _ in 0..iters {
         let channel = Channel::<u32>::new(config);
         let senders: Vec<_> = (0..producers)
-            .map(|_| {
+            .map(|k| {
                 let producer = channel.register().expect("register producer");
-                move || produce_u32(producer, per_producer, batch)
+                // Disjoint value ranges (see `expected_checksum`).
+                let base = k as u64 * per_producer;
+                move || produce_u32(producer, base, per_producer, batch)
             })
             .collect();
 
@@ -68,7 +71,7 @@ fn time_u32_rounds(
         assert_eq!(received, total, "a producer stopped early");
         assert_eq!(
             sum,
-            expected_checksum(per_producer, producers as u64, 1),
+            expected_checksum(total, 1),
             "items lost or repeated"
         );
         elapsed += time;
@@ -168,7 +171,7 @@ fn bench_zero_copy(c: &mut Criterion) {
                 let (time, received) =
                     timed_round(vec![sender], msgs, || consumer.consume_all(|v| sum.add_lanes(v)));
                 assert_eq!(received, msgs, "producer stopped early");
-                assert_eq!(sum, expected_checksum(msgs, 1, 8), "items lost or repeated");
+                assert_eq!(sum, expected_checksum(msgs, 8), "items lost or repeated");
                 elapsed += time;
             }
             elapsed

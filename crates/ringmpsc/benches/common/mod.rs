@@ -6,11 +6,13 @@
 //!   compiler drop the slot reads, so a drain of `u32` became a single
 //!   `head = tail` store. A `black_box(item)` per item reads them, but an
 //!   A/A run of identical code differed by 34%. The consumers here add every
-//!   item into a [`Checksum`] instead, and the checksum is compared with
-//!   the sum the producers sent, which also catches lost or repeated items.
+//!   item into a [`Checksum`] instead, and the count and checksum are
+//!   compared with what the producers sent (see [`expected_checksum`] for
+//!   what that catches).
 //! - Spawning and joining threads inside the timed region added 64–75 µs to
 //!   runs of about 200 µs. [`timed_round`] starts the clock only once every
-//!   producer thread is running, and stops it before joining them.
+//!   producer thread is running, holds the producers at a [`StartGate`]
+//!   until it has, and stops it before joining them.
 //!
 //! Each bench target compiles this module on its own and uses only part of
 //! it, hence the `dead_code` allowance.
@@ -18,6 +20,8 @@
 #![allow(dead_code)]
 
 use ringmpsc_rs::Backoff;
+use std::hint;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -42,24 +46,57 @@ impl Checksum {
     }
 }
 
-/// Checksum of `producers` producers that each sent `(0..per_producer)` as
-/// `u32`, each value `lanes` times.
+/// Checksum of the values `0..total`, each sent `lanes` times.
+///
+/// Producer `k` of a round sends `k * per_producer ..` so that the producers'
+/// value ranges are disjoint and together cover `0..total`. With the item
+/// count checked as well, a lost or repeated item fails the run unless
+/// another error cancels it exactly, and a repeat in one ring can't cancel
+/// a loss at the same position in another, as it could if every producer
+/// sent `0..per_producer`.
 #[must_use]
-pub fn expected_checksum(per_producer: u64, producers: u64, lanes: u64) -> Checksum {
-    // Every bench sends fewer than 2^32 items per producer, so `i as u32`
-    // never wraps and the sum of 0..n is n(n-1)/2.
-    assert!(per_producer <= 1 << 32, "items would wrap as u32");
-    let one = per_producer * per_producer.saturating_sub(1) / 2;
-    Checksum(one.wrapping_mul(producers).wrapping_mul(lanes))
+pub fn expected_checksum(total: u64, lanes: u64) -> Checksum {
+    // Every value must fit in a `u32` without wrapping, so the sum of
+    // 0..total is total(total-1)/2, which fits in a u64.
+    assert!(total <= 1 << 32, "values would wrap as u32");
+    let sum = total * total.saturating_sub(1) / 2;
+    Checksum(sum.wrapping_mul(lanes))
+}
+
+/// Holds threads that passed a [`Barrier`] until the timing thread has read
+/// the clock.
+///
+/// `Barrier::wait` releases its waiters in no fixed order, so a producer
+/// could wake first and fill its ring before the timing thread took
+/// `Instant::now()`, which made a short run look faster. Producers call
+/// [`StartGate::wait`] after the barrier; the timing thread reads the clock
+/// and then calls [`StartGate::open`]. The wait spins, but only for the few
+/// nanoseconds between the barrier and the clock read.
+#[derive(Debug, Default)]
+pub struct StartGate(AtomicBool);
+
+impl StartGate {
+    /// Lets every waiting thread through.
+    pub fn open(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Returns once [`StartGate::open`] has been called.
+    pub fn wait(&self) {
+        while !self.0.load(Ordering::Acquire) {
+            hint::spin_loop();
+        }
+    }
 }
 
 /// Runs one round of `producers` against a consumer on the calling thread
 /// and returns the time it took and the number of items received.
 ///
 /// Each producer closure gets its own thread. The clock starts once every
-/// one of them is running and stops as soon as `drain` has returned
-/// `expected` items in total, so neither spawning nor joining is timed.
-/// The consumer backs off (spin, then yield) while nothing arrives.
+/// one of them is running, and they start producing only after that (see
+/// [`StartGate`]). It stops as soon as `drain` has returned `expected` items
+/// in total, so neither spawning nor joining is timed. The consumer backs
+/// off (spin, then yield) while nothing arrives.
 ///
 /// If every producer had finished before a drain that found nothing, the
 /// loop stops waiting. Checking `is_finished` before the drain, not after,
@@ -68,7 +105,9 @@ pub fn expected_checksum(per_producer: u64, producers: u64, lanes: u64) -> Check
 /// items still in the ring. The producers are then joined, which re-raises
 /// a producer's panic, and drained until empty, because `is_finished`
 /// doesn't order a producer's last commit but the join does, and `drain`
-/// may take only part of what is left (`consume_all_up_to`). If the count
+/// may take only part of what is left (`consume_all_up_to`). On that path
+/// the clock runs until the last drain, so items drained after the join are
+/// timed too (along with the join, which is the lesser error). If the count
 /// returned is still below `expected`, a producer stopped early, and the
 /// caller's assertion reports it.
 pub fn timed_round<P>(producers: Vec<P>, expected: u64, mut drain: impl FnMut() -> usize) -> (Duration, u64)
@@ -76,12 +115,15 @@ where
     P: FnOnce() + Send + 'static,
 {
     let start_line = Arc::new(Barrier::new(producers.len() + 1));
+    let gate = Arc::new(StartGate::default());
     let handles: Vec<JoinHandle<()>> = producers
         .into_iter()
         .map(|produce| {
             let start_line = Arc::clone(&start_line);
+            let gate = Arc::clone(&gate);
             thread::spawn(move || {
                 start_line.wait();
+                gate.wait();
                 produce();
             })
         })
@@ -89,13 +131,17 @@ where
 
     start_line.wait();
     let start = Instant::now();
+    gate.open();
     let mut received = 0u64;
     let mut backoff = Backoff::new();
+    let mut elapsed = None;
     while received < expected {
         let finished = handles.iter().all(JoinHandle::is_finished);
         let n = drain();
         received += n as u64;
-        if n > 0 {
+        if received >= expected {
+            elapsed = Some(start.elapsed());
+        } else if n > 0 {
             backoff.reset();
         } else if finished {
             break;
@@ -103,10 +149,9 @@ where
             backoff.snooze();
         }
     }
-    let elapsed = start.elapsed();
 
     for handle in handles {
-        handle.join().expect("producer thread panicked");
+        handle.join().expect("fatal: producer thread panicked");
     }
     while received < expected {
         let n = drain();
@@ -115,5 +160,5 @@ where
         }
         received += n as u64;
     }
-    (elapsed, received)
+    (elapsed.unwrap_or_else(|| start.elapsed()), received)
 }

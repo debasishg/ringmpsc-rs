@@ -296,12 +296,15 @@ benchmark-methodology PR fixed:
 - **Consumers ignored their items.** `consume_all(|_| {})` on `u32`
   compiles to a single `head = tail` store, without reading a slot, so the
   figures were an upper bound on producer write speed. Every consumer now
-  adds its items into a checksum, and the checksum is compared with what the
-  producers sent, which also catches lost or repeated items.
+  adds its items into a checksum, and the count and checksum are compared
+  with what the producers sent. Producers send disjoint value ranges, so a
+  lost or repeated item fails the run unless another error cancels it
+  exactly.
 - **Thread startup was timed.** Spawning and joining threads sat inside the
   timed region; in the `stack_vs_heap` MPSC rows that was 64–75 µs of about
-  200 µs. Now the clock starts once every producer thread is running and
-  stops when the consumer has the last item (`benches/common/mod.rs`).
+  200 µs. Now the clock starts once every producer thread is running,
+  producers wait at a start gate until it has, and the clock stops when the
+  consumer has the last item (`benches/common/mod.rs`).
 - **The headline figure wasn't MPSC.** `bench_final` runs N independent
   one-producer channels, each with its own consumer thread, and sums their
   throughput. It now says so in its output; `scaling_benchmark` and the

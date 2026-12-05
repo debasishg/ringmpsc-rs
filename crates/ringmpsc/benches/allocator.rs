@@ -46,7 +46,7 @@ fn single_thread_round<A: BufferAllocator>(ring: &mut Ring<u32, A>) -> u64 {
         received += ring.consume_batch(|v| sum.add(*v)) as u64;
     }
 
-    assert_eq!(sum, expected_checksum(MSG_COUNT, 1, 1), "items lost or repeated");
+    assert_eq!(sum, expected_checksum(MSG_COUNT, 1), "items lost or repeated");
     received
 }
 
@@ -86,8 +86,10 @@ where
     for _ in 0..iters {
         let channel = Channel::<u32, A>::new_in(config, alloc.clone());
         let senders: Vec<_> = (0..producers)
-            .map(|_| {
+            .map(|k| {
                 let mut producer = channel.register().expect("register producer");
+                // Disjoint value ranges (see `expected_checksum`).
+                let base = k as u64 * per_producer;
                 move || {
                     let mut sent = 0u64;
                     let mut backoff = Backoff::new();
@@ -95,7 +97,7 @@ where
                         let want = BATCH_SIZE.min((per_producer - sent) as usize);
                         if let Some(mut r) = producer.reserve(want) {
                             let len = r.len();
-                            r.extend((0..len).map(|i| (sent + i as u64) as u32));
+                            r.extend((0..len).map(|i| (base + sent + i as u64) as u32));
                             r.commit();
                             sent += len as u64;
                             backoff.reset();
@@ -113,7 +115,7 @@ where
         assert_eq!(received, total, "a producer stopped early");
         assert_eq!(
             sum,
-            expected_checksum(per_producer, producers as u64, 1),
+            expected_checksum(total, 1),
             "items lost or repeated"
         );
         elapsed += time;
