@@ -1,6 +1,6 @@
 # ringmpsc
 
-A high-performance lock-free Multi-Producer Single-Consumer (MPSC) channel implementation in Rust, achieving **6+ billion messages per second**.
+A high-performance lock-free Multi-Producer Single-Consumer (MPSC) channel implementation in Rust. On an Apple M1, one channel moves **12–17 billion `u32` messages per second** from 2 to 8 producers, with a consumer that reads every item (see [Performance](../../README.md#performance)).
 
 This is a Rust port of the [RingMPSC](https://github.com/boonzy00/ringmpsc) Zig implementation. Each producer gets a dedicated SPSC ring buffer (ring decomposition), eliminating producer-producer contention.
 

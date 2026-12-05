@@ -1,6 +1,6 @@
 # RingMPSC-RS — Claude Project Context
 
-Lock-free Rust workspace built on **ring decomposition** (each producer owns a dedicated SPSC ring, eliminating producer-producer contention). Targets 6–7 billion messages/second.
+Lock-free Rust workspace built on **ring decomposition** (each producer owns a dedicated SPSC ring, eliminating producer-producer contention). On an Apple M1, one channel moves 12–17 billion `u32` messages/second from 2 to 8 producers, with a consumer that reads every item (README, #60).
 
 ## Workspace Crates
 
@@ -120,7 +120,7 @@ Pedantic baseline. Workspace `Cargo.toml` allows: `cast_possible_truncation`, `c
 
 | Flag | Crate | Effect |
 |------|-------|--------|
-| `stack-ring` | ringmpsc-rs | `StackRing`/`StackChannel` — inline buffer, compile-time capacity. Was 2.1× faster than heap for SPSC on M1 (`a2affaf`). Since #68 (vectorized drain, aligned buffer) stack leads for SPSC on M5 Pro (1.47×), and heap leads or ties at 4P and 8P (README) |
+| `stack-ring` | ringmpsc-rs | `StackRing`/`StackChannel` — inline buffer, compile-time capacity. Was 2.1× faster than heap for SPSC on M1 (`a2affaf`). With #60's benchmark method (checksummed consumers, untimed startup), stack leads SPSC on both machines (M1 1.43×, M5 Pro 1.08×). On M1 it also leads at 2P and 4P; on M5 Pro heap leads there by 6–8%. Both machines are level at 8P (README) |
 | `loom` | ringmpsc-rs | Replace std atomics with loom for exhaustive concurrency testing |
 | `quint-mbt` | ringmpsc-rs | Model-based tests driven by Quint spec + ITF traces |
 | `allocator-api` | ringmpsc-rs | Nightly custom allocator API (`cargo +nightly test ... --features allocator-api`; the pinned stable toolchain rejects it) |
