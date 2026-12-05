@@ -14,7 +14,10 @@
 //! - Adaptive backoff (spin → yield → park)
 //! - Zero-copy reserve/commit API
 //!
-//! Achieves 50+ billion messages/second on AMD Ryzen 7 5700.
+//! On an Apple M1, one channel moves 12–17 billion `u32` messages per second
+//! from 2 to 8 producers, with a consumer that reads every item (the
+//! `scaling_benchmark` binary; see the workspace README for other machines
+//! and benchmarks).
 //!
 //! # Example
 //!

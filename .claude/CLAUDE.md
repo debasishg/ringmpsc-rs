@@ -1,6 +1,6 @@
 # RingMPSC-RS — Claude Project Context
 
-Lock-free Rust workspace built on **ring decomposition** (each producer owns a dedicated SPSC ring, eliminating producer-producer contention). Targets 6–7 billion messages/second.
+Lock-free Rust workspace built on **ring decomposition** (each producer owns a dedicated SPSC ring, eliminating producer-producer contention). On an Apple M1, one channel moves 12–17 billion `u32` messages/second from 2 to 8 producers, with a consumer that reads every item (README, #60).
 
 ## Workspace Crates
 

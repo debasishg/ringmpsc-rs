@@ -4,6 +4,8 @@
 **Project:** ringmpsc-rs v0.1.0  
 **Platform:** Apple Silicon (MacBook Air)
 
+> **Historical report.** These figures were measured with benchmarks that #60 later found to overstate throughput: the consumers ignored their items and thread startup was timed (see [Benchmark Methodology](#benchmark-methodology)). Read them as a record of this optimization round, not as current performance. Current figures are in the workspace [README](../../README.md#performance).
+
 ## Executive Summary
 
 Three targeted optimizations were applied to ringmpsc-rs, resulting in **3-38% performance improvements** across all benchmarks. The most significant gain came from simplifying the Reservation API, which achieved a **38% improvement** in the zero-copy path.
@@ -132,7 +134,7 @@ pub const fn new(ring_bits: u8, max_producers: usize, enable_metrics: bool) -> S
 
 **Peak Performance:** 9.21 billion messages per second (6P6C configuration)
 
-> **On advertised throughput**: The README and workspace documentation advertise "6+ billion messages/second." This is a conservative figure based on typical production configurations (4P4C = 8.44 B/s) and is intended as a lower bound that holds across common hardware. The absolute peak (9.21 B/s) is achieved at exactly 6P6C on Apple Silicon; other configurations and platforms will vary.
+> **Note:** this table came from an earlier version of `bench_final`, before `c52e4db` gave each producer its own channel, and its consumers ignored their items. The "6+ billion messages/second" the README once advertised was based on it.
 
 ## Performance Analysis
 
@@ -278,31 +280,55 @@ Config::default(): {
 
 ## Benchmark Methodology
 
-- **Platform:** Apple Silicon (MacBook Air, M1/M2)
+The figures in this January 2026 report were measured this way:
+
+- **Platform:** an Apple Silicon MacBook Air (the model wasn't recorded)
 - **Compiler:** rustc 1.85+ with `--release` optimizations
 - **Harness:** Criterion v0.5 (statistical analysis)
 - **Message Size:** 4 bytes (u32)
-- **Batch Size:** 32,768 items (32KB of data)
+- **Batch Size:** 32,768 items (128 KB of `u32`) in `bench_final`
 - **Iterations:** 100 samples per benchmark
-- **Workload:** 500M messages per producer (2GB total data movement)
+- **Workload:** 500M messages per producer (2 GB per producer) in `bench_final`
+
+#60 found three problems with the benchmarks of that time, which #60's
+benchmark-methodology PR fixed:
+
+- **Consumers ignored their items.** `consume_all(|_| {})` on `u32`
+  compiles to a single `head = tail` store, without reading a slot, so the
+  figures were an upper bound on producer write speed. Every consumer now
+  adds its items into a checksum, and the checksum is compared with what the
+  producers sent, which also catches lost or repeated items.
+- **Thread startup was timed.** Spawning and joining threads sat inside the
+  timed region; in the `stack_vs_heap` MPSC rows that was 64–75 µs of about
+  200 µs. Now the clock starts once every producer thread is running and
+  stops when the consumer has the last item (`benches/common/mod.rs`).
+- **The headline figure wasn't MPSC.** `bench_final` runs N independent
+  one-producer channels, each with its own consumer thread, and sums their
+  throughput. It now says so in its output; `scaling_benchmark` and the
+  criterion benches measure MPSC.
+
+The figures in this report are therefore not comparable with later runs.
+The current figures, measured the new way, are in the workspace
+[README](../../README.md#performance).
 
 ## Reproduction
 
 ```bash
 # Run all benchmarks
-cargo bench
+cargo bench -p ringmpsc-rs --features stack-ring
 
 # Run specific benchmark
-cargo bench --bench throughput spsc
+cargo bench -p ringmpsc-rs --bench throughput spsc
 
 # View HTML reports
 open target/criterion/report/index.html
 
-# Run raw throughput test
-cargo run --release --example bench_final
+# N independent SPSC channels, and MPSC scaling
+cargo run -p ringmpsc-rs --release --bin bench_final
+cargo run -p ringmpsc-rs --release --bin scaling_benchmark
 
 # Compare with baseline (if saved)
-cargo bench --save-baseline after
+cargo bench -p ringmpsc-rs --save-baseline after
 ```
 
 ## References

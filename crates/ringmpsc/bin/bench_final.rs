@@ -1,6 +1,21 @@
+//! Aggregate throughput of N independent SPSC channels.
+//!
+//! Each of the N producers has its own one-producer channel and its own
+//! consumer thread, so this measures how N SPSC pipes scale side by side,
+//! not MPSC: no consumer ever drains more than one ring. The MPSC figures
+//! come from `scaling_benchmark` and the criterion benches.
+//!
+//! Consumers add every item into a checksum that is checked against what the
+//! producers sent, so the slot reads can't be optimised away. The clock
+//! starts once all 2N threads are running and stops when the last consumer
+//! has received its items; spawning and joining are not timed (#60).
+
+#[path = "../benches/common/mod.rs"]
+mod common;
+
+use common::{expected_checksum, Checksum};
 use ringmpsc_rs::{Channel, Config};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Instant;
 
@@ -14,106 +29,103 @@ fn run_benchmark(num_producers: usize) {
     let channels: Vec<Arc<Channel<u32>>> = (0..num_producers)
         .map(|_| Arc::new(Channel::new(config)))
         .collect();
-    
-    // Consumer counts (one per consumer thread)
-    let consumer_counts: Vec<Arc<AtomicU64>> = (0..num_producers)
-        .map(|_| Arc::new(AtomicU64::new(0)))
-        .collect();
-    
-    let start = Instant::now();
-    
-    // Spawn N consumer threads (one per ring) - like Zig version
-    let mut consumer_handles = vec![];
-    for (id, count) in consumer_counts.iter().enumerate().take(num_producers) {
-        let ch = Arc::clone(&channels[id]);
-        let count = Arc::clone(count);
-        
-        let handle = thread::spawn(move || {
-            // Dedicated ring for this consumer: the only ring of its channel
-            let mut consumer = ch.consumer().expect("one consumer per channel");
-            let ring = ch.get_ring(0).expect("channel has one ring");
-            let mut consumed = 0u64;
-            
-            loop {
-                let n = consumer.consume_all(|_item| {
-                    // Process item (no-op for benchmark)
-                }) as u64;
-                
-                consumed += n;
-                
-                if n == 0 {
-                    // Check if ring is closed and empty
-                    if ring.is_closed() && ring.is_empty() {
-                        break;
-                    }
-                    thread::yield_now();
-                }
-            }
-            
-            count.store(consumed, Ordering::Release);
-        });
-        consumer_handles.push(handle);
-    }
-    
-    // Spawn N producer threads
-    let mut producer_handles = vec![];
-    for ch in &channels {
-        let ch = Arc::clone(ch);
-        
-        let handle = thread::spawn(move || {
-            let mut producer = ch.register().unwrap();
-            let mut sent = 0u64;
-            
-            while sent < MSG_PER_PRODUCER {
-                let remaining = MSG_PER_PRODUCER - sent;
-                let want = BATCH_SIZE.min(remaining as usize);
-                
-                loop {
-                    if let Some(mut r) = producer.reserve(want) {
-                        let n = r.len();
-                        
-                        // Write straight into the ring's slots
-                        r.extend((0..n).map(|i| (sent + i as u64) as u32));
-                        
-                        sent += n as u64;
-                        r.commit();
-                        break;
-                    }
-                    thread::yield_now();
-                }
-            }
-        });
-        producer_handles.push(handle);
-    }
-    
-    // Wait for all producers
-    for handle in producer_handles {
-        handle.join().unwrap();
-    }
-    
-    // Close all rings to signal consumers
-    for ch in &channels {
-        ch.close();
-    }
-    
-    // Wait for all consumers
-    for handle in consumer_handles {
-        handle.join().unwrap();
-    }
-    
-    let duration = start.elapsed();
-    
-    // Sum all consumer counts
-    let total_consumed: u64 = consumer_counts
+
+    // Every producer and consumer thread, plus this one.
+    let start_line = Arc::new(Barrier::new(2 * num_producers + 1));
+
+    // N consumer threads, one per channel. Each returns when its last item
+    // arrived, how many it received, and their checksum.
+    let consumer_handles: Vec<_> = channels
         .iter()
-        .map(|c| c.load(Ordering::Acquire))
-        .sum();
-    
+        .map(|ch| {
+            let ch = Arc::clone(ch);
+            let start_line = Arc::clone(&start_line);
+            thread::spawn(move || {
+                let mut consumer = ch.consumer().expect("one consumer per channel");
+                let ring = ch.get_ring(0).expect("channel has one ring");
+                let mut consumed = 0u64;
+                let mut sum = Checksum::default();
+                start_line.wait();
+
+                while consumed < MSG_PER_PRODUCER {
+                    let n = consumer.consume_all(|v| sum.add(*v)) as u64;
+                    consumed += n;
+                    // The producer closes the channel when it is done (or
+                    // panics), so an empty closed ring means it stopped early.
+                    if n == 0 {
+                        if ring.is_closed() && ring.is_empty() {
+                            break;
+                        }
+                        thread::yield_now();
+                    }
+                }
+                (Instant::now(), consumed, sum)
+            })
+        })
+        .collect();
+
+    // N producer threads
+    let producer_handles: Vec<_> = channels
+        .iter()
+        .map(|ch| {
+            let ch = Arc::clone(ch);
+            let start_line = Arc::clone(&start_line);
+            thread::spawn(move || {
+                // Close on the way out, panicking or not, so the consumer
+                // doesn't wait forever.
+                struct CloseOnDrop(Arc<Channel<u32>>);
+                impl Drop for CloseOnDrop {
+                    fn drop(&mut self) {
+                        self.0.close();
+                    }
+                }
+                let _close = CloseOnDrop(Arc::clone(&ch));
+                let mut producer = ch.register().expect("register producer");
+                let mut sent = 0u64;
+                start_line.wait();
+
+                while sent < MSG_PER_PRODUCER {
+                    let want = BATCH_SIZE.min((MSG_PER_PRODUCER - sent) as usize);
+                    loop {
+                        if let Some(mut r) = producer.reserve(want) {
+                            let n = r.len();
+                            // Write straight into the ring's slots
+                            r.extend((0..n).map(|i| (sent + i as u64) as u32));
+                            sent += n as u64;
+                            r.commit();
+                            break;
+                        }
+                        thread::yield_now();
+                    }
+                }
+            })
+        })
+        .collect();
+
+    start_line.wait();
+    let start = Instant::now();
+
+    for handle in producer_handles {
+        handle.join().expect("producer thread panicked");
+    }
+    let results: Vec<_> = consumer_handles
+        .into_iter()
+        .map(|h| h.join().expect("consumer thread panicked"))
+        .collect();
+
+    let end = results.iter().map(|r| r.0).max().expect("at least one consumer");
+    let duration = end.duration_since(start);
+    let total_consumed: u64 = results.iter().map(|r| r.1).sum();
+    for (_, consumed, sum) in &results {
+        assert_eq!(*consumed, MSG_PER_PRODUCER, "a producer stopped early");
+        assert_eq!(*sum, expected_checksum(MSG_PER_PRODUCER, 1, 1), "items lost or repeated");
+    }
+
     let throughput = total_consumed as f64 / duration.as_secs_f64();
-    
+
     println!(
-        "| {:4} | {:12.2} | {:8.1} |",
-        format!("{}P{}C", num_producers, num_producers),
+        "| {:9} | {:12.2} | {:8.1} |",
+        format!("{num_producers} × SPSC"),
         throughput / 1_000_000_000.0,
         total_consumed as f64 / 1_000_000.0
     );
@@ -122,24 +134,20 @@ fn run_benchmark(num_producers: usize) {
 fn main() {
     println!();
     println!("═══════════════════════════════════════════════════════════════════════════════");
-    println!("║                   RINGMPSC-RS - THROUGHPUT BENCHMARK                        ║");
+    println!("║              RINGMPSC-RS - N INDEPENDENT SPSC CHANNELS                      ║");
     println!("═══════════════════════════════════════════════════════════════════════════════");
     println!("Config:   {}M msgs/producer, batch={}, ring=64K slots", MSG_PER_PRODUCER / 1_000_000, BATCH_SIZE);
-    println!("Pattern:  N producers × N consumers (dedicated ring per consumer)\n");
-    
-    println!("┌──────┬──────────────┬──────────┐");
-    println!("│ Conf │ Throughput   │ Total    │");
-    println!("├──────┼──────────────┼──────────┤");
-    
-    // Test configurations: N producers, N consumers (SPMC pattern)
-    run_benchmark(1); // 1P1C
-    run_benchmark(2); // 2P2C
-    run_benchmark(4); // 4P4C
-    run_benchmark(6); // 6P6C
-    run_benchmark(8); // 8P8C
-    
-    println!("└──────┴──────────────┴──────────┘");
-    println!("\nB/s = billion messages per second");
-    println!("Pattern matches Zig implementation: each consumer reads from dedicated ring");
+    println!("Pattern:  N producers × N consumers, one channel per pair (not MPSC)\n");
+
+    println!("┌───────────┬──────────────┬──────────┐");
+    println!("│ Conf      │ Throughput   │ Total M  │");
+    println!("├───────────┼──────────────┼──────────┤");
+
+    for n in [1, 2, 4, 6, 8] {
+        run_benchmark(n);
+    }
+
+    println!("└───────────┴──────────────┴──────────┘");
+    println!("\nThroughput in billion messages per second, summed over all channels.");
     println!("═══════════════════════════════════════════════════════════════════════════════\n");
 }

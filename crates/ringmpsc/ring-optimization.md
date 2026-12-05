@@ -52,7 +52,7 @@ Producer 2  ──►  [SPSC Ring 2]  ──┘
 
 **Trade-off:** The consumer must poll N rings, making consumption O(N) per sweep. In practice N is small (typically 4–32), and each poll is a single Acquire load (6–20 ns), so the overhead is negligible compared to the contention elimination.
 
-**Measured impact:** 90× faster than `crossbeam-channel`, 184× faster than `std::sync::mpsc`, peaking at 9.21 billion messages/second (6P6C).
+**Measured impact:** in the January 2026 measurements in [PERFORMANCE.md](PERFORMANCE.md), 90× faster than `crossbeam-channel` and 184× faster than `std::sync::mpsc`. Those benchmarks overstated throughput (#60: their consumers ignored their items and thread startup was timed); for current figures see the workspace [README](../../README.md#performance).
 
 ---
 
@@ -712,4 +712,4 @@ The optimization strategy in `ringmpsc` follows a clear hierarchy:
 3. **Zero-copy third** — Reservation API eliminates data movement; owned consumption eliminates clones.
 4. **Atomics last** — Cached sequence numbers, minimum ordering, and batch amortization reduce the remaining overhead to near-zero.
 
-Each layer builds on the previous: zero-copy only helps if cache misses are already minimized, and cache optimization only helps if contention is already eliminated. The result is a system that achieves 9+ billion messages/second on commodity hardware with a safe Rust API.
+Each layer builds on the previous: zero-copy only helps if cache misses are already minimized, and cache optimization only helps if contention is already eliminated. The result is a system that moves 12–17 billion `u32` messages per second through one channel on an Apple M1 laptop, with a consumer that reads every item, behind a safe Rust API.

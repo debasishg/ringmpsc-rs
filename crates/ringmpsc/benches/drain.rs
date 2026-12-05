@@ -1,9 +1,9 @@
 //! Single-thread drain throughput: how fast `consume_batch` moves items out
 //! of a full ring (#60, #68).
 //!
-//! The other benches pass items to a no-op or `black_box` consumer and fold
-//! the drain into a producer-consumer round trip, so they barely see the
-//! drain loop. Here each iteration fills `RINGS` rings of `CAP` `u32` without
+//! The other benches fold the drain into a producer-consumer round trip, so
+//! the producer's speed bounds what they can show of the drain loop. Here
+//! each iteration fills `RINGS` rings of `CAP` `u32` without
 //! timing it, then times draining all of them with a summing handler, so
 //! only the consume path is measured.
 //!
