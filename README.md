@@ -132,7 +132,7 @@ Ranges: 1P × 1C 5.61–6.76, 2P × 2C 15.18–19.08, 4P × 4C 10.98–16.79, 6P
 
 ### Apple M5 Pro (48 GB RAM) — December 2026
 
-Measured at `2b54adc` (#68, on top of `main` at `d72909e`). macOS reports 6 "Super" and 12 "Performance" cores, so even the 8P × 8C runs (16 busy threads) fit on cores of their own. Each benchmark ran three times, alternating with runs of `d72909e`; the tables give the median of the three #68 runs. Rows whose runs differed by more than 10% show the range below the table.
+Measured at `2b54adc` (#68, on top of `main` at `d72909e`), except the Batch rows, which are at `a75d2b7` (see below). macOS reports 6 "Super" and 12 "Performance" cores, so even the 8P × 8C runs (16 busy threads) fit on cores of their own. Each benchmark ran three times, alternating with runs of `d72909e`; the tables give the median of the three #68 runs. Rows whose runs differed by more than 10% show the range below the table.
 
 #### Core Throughput (`--bench throughput`)
 
@@ -142,15 +142,17 @@ Measured at `2b54adc` (#68, on top of `main` at `d72909e`). macOS reports 6 "Sup
 | MPSC 2P (heap) | 4.15 Gelem/s | 3.91 Gelem/s |
 | MPSC 4P (heap) | 4.11 Gelem/s | 3.78 Gelem/s |
 | MPSC 8P (heap) | 4.09 Gelem/s | 3.39 Gelem/s |
-| Batch 256 | 1.96 Gelem/s | 1.91 Gelem/s |
+| Batch 256 | 1.97 Gelem/s | 1.91 Gelem/s |
 | Batch 1024 | 3.07 Gelem/s | 3.06 Gelem/s |
-| Batch 4096 | 3.87 Gelem/s | 3.77 Gelem/s |
-| Batch 16384 | 4.16 Gelem/s | 4.00 Gelem/s |
+| Batch 4096 | 3.86 Gelem/s | 3.77 Gelem/s |
+| Batch 16384 | 4.13 Gelem/s | 4.00 Gelem/s |
 | Zero-copy reserve/commit | 1.58 Gelem/s | 937 Melem/s |
 | Contention, 4P small ring | 708 Melem/s | — |
 | Contention, 8P small ring | 1.12 Gelem/s | — |
 
 Every row varied by under 10% across runs and is within about 5% of `d72909e`; the consumers in this benchmark do little per item, so #68's drain changes barely show here. The MPSC rows don't fall off as producers are added: 2P, 4P and 8P all measure about 4.1 Gelem/s, where in April 8P was 13% below 2P.
+
+The Batch rows are the only ones that call `consume_all_up_to`, so they are the only ones #68's follow-up commit `a75d2b7`, which makes the start-ring rotation cheaper, can change (see the M1 notes above). They were rerun 5 times, alternating `d72909e`, `2b54adc` and `a75d2b7`, and the table gives the `a75d2b7` medians. At `2b54adc` the rotation cost Batch 256 3.8% (1.911 vs 1.987 Gelem/s) and Batch 1024 1.6% (3.035 vs 3.084); at `a75d2b7` those are 1.0% (1.968) and 0.5% (3.069) below `d72909e`, and Batch 4096 and 16384 are within 0.3%. Every run agreed with its median to within 2%.
 
 #### Stack vs Heap (`--features stack-ring --bench stack_vs_heap`)
 
