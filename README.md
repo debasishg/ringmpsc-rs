@@ -93,7 +93,7 @@ Ranges: heap SPSC 6.06–7.19, stack 4P 5.76–7.24 Gelem/s.
 
 #68 sped up the stack cases: SPSC by 24% (5.40 → 6.69 Gelem/s), 2P by 25%, 4P by 24% and 8P by 6%, measured against `d72909e` in alternating runs. The heap rows changed by less than their run-to-run spread. On the M1 the stack ring now matches heap from SPSC to 4P, and trails at 8P, where 9 threads share 4 performance and 4 efficiency cores.
 
-The heap and stack cases in this benchmark don't write the same way. The heap ones write with `Reservation::extend`, which the compiler can vectorize; the stack ones still write one slot at a time through a raw pointer. So the table compares write loops as much as ring layouts. On the same M1 at `a2affaf` (April 2026), before the heap cases switched to `extend`, the stack ring was 2.1× faster for SPSC (6.38 vs 2.98 Gelem/s). The 8P rows gained the most from #54, which made this benchmark's threads back off (spin, then yield) instead of spinning: heap 5.80 → 8.68 and stack 4.52 → 7.00 Gelem/s at `93a8199`.
+On the same M1 at `a2affaf` (April 2026), before the heap cases switched to `Reservation::extend`, the stack ring was 2.1× faster for SPSC (6.38 vs 2.98 Gelem/s). The 8P rows gained the most from #54, which made this benchmark's threads back off (spin, then yield) instead of spinning: heap 5.80 → 8.68 and stack 4.52 → 7.00 Gelem/s at `93a8199`.
 
 #### Drain (`--features stack-ring --bench drain`)
 
@@ -166,7 +166,7 @@ The Batch rows are the only ones that call `consume_all_up_to`, so they are the 
 
 Ranges: heap SPSC 7.43–8.81, stack SPSC 9.17–10.99, heap 2P 6.74–7.70 Gelem/s.
 
-#68 sped up the stack cases: SPSC by 77% (6.21 → 10.98 Gelem/s), 2P by 25%, 4P by 13% and 8P by 8%, measured against `d72909e` in alternating runs. The stack ring's drain now vectorizes even when a batch wraps the end of the buffer, and the buffer starts on its own 128-byte line, apart from the consumer's cached tail. The heap rows changed by less than their run-to-run spread. The stack ring is now ahead for SPSC and 2P and level with heap at 4P, although its cases still write one slot at a time while the heap ones write with the vectorizable `Reservation::extend` (see the note under the M1 table). In April the stack ring led everywhere (9.39 vs 3.83 Gelem/s at 4P); in the `17d996b` run heap led in every row.
+#68 sped up the stack cases: SPSC by 77% (6.21 → 10.98 Gelem/s), 2P by 25%, 4P by 13% and 8P by 8%, measured against `d72909e` in alternating runs. The stack ring's drain now vectorizes even when a batch wraps the end of the buffer, and the buffer starts on its own 128-byte line, apart from the consumer's cached tail. The heap rows changed by less than their run-to-run spread. The stack ring is now ahead for SPSC and 2P and level with heap at 4P. Whether the two write loops compile differently is still open (#69). In April the stack ring led everywhere (9.39 vs 3.83 Gelem/s at 4P); in the `17d996b` run heap led in every row.
 
 #### Drain (`--features stack-ring --bench drain`)
 
