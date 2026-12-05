@@ -548,3 +548,47 @@ fn miri_stack_send_larger_than_free_space_across_the_wrap() {
     consumer.consume_all(|v| seen.push(*v));
     assert_eq!(seen, (1..=18).collect::<Vec<u64>>());
 }
+
+/// Metrics counters (#60) under concurrency: two producers count sends, the
+/// consumer counts receives, and a third thread reads snapshots meanwhile.
+/// Each counter has one writer and is read with plain `Relaxed` loads, so
+/// Miri checks that no access to them races.
+#[test]
+fn miri_metrics_counted_concurrently() {
+    const PER_PRODUCER: u64 = 12;
+    let channel = Channel::<u64>::new(Config::new(3, 2, true));
+    let total = 2 * PER_PRODUCER;
+
+    std::thread::scope(|s| {
+        for _ in 0..2 {
+            let producer = channel.register().expect("register producer");
+            s.spawn(move || {
+                let items: Vec<u64> = (0..PER_PRODUCER).collect();
+                let mut sent = 0;
+                while sent < items.len() {
+                    sent += producer.send(&items[sent..(sent + 3).min(items.len())]);
+                    std::thread::yield_now();
+                }
+            });
+        }
+        s.spawn(|| {
+            for _ in 0..4 {
+                let m = channel.metrics();
+                assert!(m.messages_sent <= total && m.messages_received <= total);
+                std::thread::yield_now();
+            }
+        });
+        let mut consumer = channel.consumer().expect("take the consumer");
+        let mut received = 0;
+        while received < total {
+            received += consumer.consume_all(|_| {}) as u64;
+            std::thread::yield_now();
+        }
+    });
+
+    let m = channel.metrics();
+    assert_eq!(m.messages_sent, total);
+    assert_eq!(m.messages_received, total);
+    assert!(m.batches_sent >= total / 3, "one batch per successful send");
+    assert!(m.batches_received >= 1);
+}

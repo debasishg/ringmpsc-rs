@@ -17,7 +17,11 @@ The struct layout groups fields into 128-byte-aligned zones:
 | Producer hot | `tail`, `cached_head` | Producer only (or producer-read by consumer) |
 | Consumer hot | `head`, `cached_tail` | Consumer only (or consumer-read by producer) |
 | Producer-read flag | `closed` (own 128-byte line) | Read by the producer on every `reserve`; written once, by `close()` |
-| Cold | `active`, `metrics` | Rarely touched by the producer (metrics are written by the consumer when enabled) |
+| Producer metrics | `messages_sent`, `batches_sent` (own 128-byte line) | Written by the producer on each commit when metrics are enabled; read by any thread for a snapshot |
+| Consumer metrics | `messages_received`, `batches_received` (own 128-byte line) | Written by the consumer on each drain when metrics are enabled; read by any thread for a snapshot |
+| Cold | `active`, then `config` and the buffer pointer | `active` rarely changes; `config` and the buffer pointer are read by both sides on every operation and never written after construction |
+
+Each metrics counter has a single writer (INV-SW-01, INV-SW-02), so an add is a `Relaxed` load and a `Relaxed` store rather than an atomic read-modify-write. Before #60 the counters were read-modify-writes on the line holding `config` and the buffer pointer, so every count invalidated that line in the other side's cache.
 
 > **Spec reference:** INV-MEM-01 in [spec.md](spec.md)
 

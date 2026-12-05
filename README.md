@@ -83,6 +83,19 @@ Measured on `main` at `cb9cf33` (#68 merged) with the benchmarks as changed by #
 
 Ranges: Contention 4P 61–69 Melem/s. Most rows rose. Two things changed at once and weren't measured separately: the old consumers passed every item to `black_box`, which forces a store per item, and thread startup is no longer timed. The contention rows push one item per reservation, so they measure per-operation cost, not the drain.
 
+#### Metrics (`--bench throughput -- metrics`)
+
+SPSC, 2M `u32` per round, with `enable_metrics` off and on. Medians of three rounds, alternating `main` at `6b46e32` and #60's metrics-layout PR (#71), which gives the producer's and the consumer's counters their own cache lines and counts with a single-writer load and store instead of an atomic read-modify-write.
+
+| Reservation | Metrics | `main` | #71 |
+|-------------|---------|--------|-----|
+| 32 slots | off | 575 Melem/s | 576 Melem/s |
+| 32 slots | on | 449 Melem/s | **571 Melem/s** |
+| 1 slot | off | 20.7 Melem/s | 20.7 Melem/s |
+| 1 slot | on | 12.8 Melem/s | **35.8 Melem/s** |
+
+Every run agreed with its median to within 8%. With 32-slot reservations, turning metrics on now costs about 1%, down from 22%. With 1-slot reservations, metrics on is now faster than metrics off. That fits #60's observation that a little extra work per commit slows the consumer enough to take larger batches per drain, but it wasn't profiled here. The other `throughput` and `drain` rows moved by less than 3% between the two, except contention (4P +5.9%; 8P −11%, with overlapping ranges), so the tables above stand.
+
 #### Stack vs Heap (`--features stack-ring --bench stack_vs_heap`)
 
 | Benchmark | Heap | Stack | Stack ÷ Heap | Old method (heap / stack) |

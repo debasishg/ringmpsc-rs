@@ -197,10 +197,14 @@ pub struct Ring<T, A: BufferAllocator = HeapAllocator> {
     /// Whether this ring is active
     active: CacheAligned<AtomicBool>,
     /// Whether this ring is closed. Read by the producer on every `reserve`,
-    /// so it gets its own cache line, apart from the consumer-written metrics
-    /// that follow it (INV-MEM-01).
+    /// so it gets its own cache line, apart from the metrics lines that
+    /// follow it: the producer's counters, then the consumer's (INV-MEM-01).
     closed: CacheAligned<AtomicBool>,
-    /// Thread-safe metrics (uses atomics internally)
+    /// Message and batch counters, counted when `config.enable_metrics` is
+    /// set. The producer's and the consumer's counters each have a line of
+    /// their own, so counting dirties neither the other side's line nor the
+    /// one holding `config` and `base`, which both sides read on every
+    /// operation (INV-MEM-01).
     metrics: Metrics,
 
     // === CONFIG ===

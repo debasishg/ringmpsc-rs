@@ -74,7 +74,8 @@ pub use allocator::StdAllocator;
 pub use backoff::Backoff;
 pub use channel::{Channel, ChannelError, Consumer, Producer};
 pub use config::{Config, HIGH_THROUGHPUT_CONFIG, LOW_LATENCY_CONFIG};
-pub use metrics::{Metrics, MetricsSnapshot};
+pub(crate) use metrics::Metrics;
+pub use metrics::MetricsSnapshot;
 pub use reservation::{CommitError, Reservation};
 pub use ring::Ring;
 pub use gate::{SendGates, SendSection};
@@ -93,6 +94,11 @@ pub use gate::{GatesImpl, SectionImpl};
 #[cfg(feature = "loom")]
 #[doc(hidden)]
 pub use wake::{WakeConsumerImpl, WakeFlagImpl};
+/// The single-writer metrics counter over any atomic word, for the loom
+/// tests. Not public API.
+#[cfg(feature = "loom")]
+#[doc(hidden)]
+pub use metrics::{CounterImpl, CounterWord};
 
 #[cfg(feature = "stack-ring")]
 pub use stack_ring::{StackRing, StackRing4K, StackRing8K, StackRing16K, StackRing64K};

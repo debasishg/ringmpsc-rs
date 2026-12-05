@@ -204,3 +204,71 @@ fn test_consume_up_to_limit() {
 
     assert_eq!(total, 1000);
 }
+
+/// Metrics (#60): with 4 producers, a consumer and a reader running at once,
+/// every counter only grows, and once the run ends the counts are exact.
+/// Every counter here has its one legitimate writer, so this checks the
+/// single-writer counters under real concurrency; it can't detect a second
+/// writer. `loom_counter_two_writers_lose_a_count` covers that case.
+#[test]
+fn test_metrics_exact_under_concurrency() {
+    const PRODUCERS: u64 = 4;
+    const PER_PRODUCER: u64 = 200_000;
+    const BATCH: usize = 64;
+    let channel = Channel::<u64>::new(Config::new(10, PRODUCERS as usize, true));
+    let total = PRODUCERS * PER_PRODUCER;
+    let done = std::sync::atomic::AtomicBool::new(false);
+
+    thread::scope(|s| {
+        for _ in 0..PRODUCERS {
+            let producer = channel.register().expect("register producer");
+            s.spawn(move || {
+                let items = vec![7u64; BATCH];
+                let mut sent = 0u64;
+                let mut backoff = ringmpsc_rs::Backoff::new();
+                while sent < PER_PRODUCER {
+                    let n = (PER_PRODUCER - sent).min(BATCH as u64) as usize;
+                    // A send that stores anything counts as one batch.
+                    let stored = producer.send(&items[..n]);
+                    if stored == 0 {
+                        backoff.snooze();
+                    } else {
+                        backoff.reset();
+                    }
+                    sent += stored as u64;
+                }
+            });
+        }
+        s.spawn(|| {
+            let mut last = channel.metrics();
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let m = channel.metrics();
+                assert!(m.messages_sent >= last.messages_sent, "messages_sent went down");
+                assert!(m.messages_received >= last.messages_received, "messages_received went down");
+                assert!(m.batches_sent >= last.batches_sent, "batches_sent went down");
+                assert!(m.batches_received >= last.batches_received, "batches_received went down");
+                last = m;
+                thread::yield_now();
+            }
+        });
+        let mut consumer = channel.consumer().expect("take the consumer");
+        let mut received = 0u64;
+        let mut backoff = ringmpsc_rs::Backoff::new();
+        while received < total {
+            let n = consumer.consume_all(|_| {}) as u64;
+            if n == 0 {
+                backoff.snooze();
+            } else {
+                backoff.reset();
+            }
+            received += n;
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+
+    let m = channel.metrics();
+    assert_eq!(m.messages_sent, total);
+    assert_eq!(m.messages_received, total);
+    assert!(m.batches_sent >= total / BATCH as u64, "at most BATCH items per batch");
+    assert!(m.batches_received >= 1 && m.batches_received <= total);
+}

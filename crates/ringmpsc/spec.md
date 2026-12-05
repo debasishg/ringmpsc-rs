@@ -10,6 +10,8 @@ Hot atomic fields (`tail`, `head`, `cached_head`, `cached_tail`) must be 128-byt
 **Implementation**: `CacheAligned<T>` wrapper with `#[repr(align(128))]`
 **Location**: [src/ring.rs#L56-L68](../src/ring.rs#L56-L68)
 
+The `Ring`'s metrics counters follow the same rule: the producer's (`messages_sent`, `batches_sent`) and the consumer's (`messages_received`, `batches_received`) each sit on a 128-byte line of their own, apart from each other and from the line holding `config` and the buffer pointer, which both sides read on every operation (`src/metrics.rs`, #60).
+
 ### INV-MEM-02: Power-of-Two Capacity
 Buffer capacity must be a power of 2 to enable efficient index wrapping via bitwise AND (`idx & mask`) instead of modulo.
 
@@ -128,14 +130,20 @@ A `Reservation` grants exclusive write access to uninitialized slots. The produc
 |-------|--------|--------|
 | `tail` | Producer only | Consumer (Acquire) |
 | `cached_head` | Producer only | Producer only |
+| `metrics.messages_sent`, `metrics.batches_sent` | Producer only | Any thread (Relaxed) |
 
 ### INV-SW-02: Consumer-Owned Fields
 | Field | Writer | Reader |
 |-------|--------|--------|
 | `head` | Consumer only | Producer (Acquire) |
 | `cached_tail` | Consumer only | Consumer only |
+| `metrics.messages_received`, `metrics.batches_received` | Consumer only | Any thread (Relaxed) |
 
 **Enforced by**: every consumer method on `Ring` takes `&mut self`, and a `Channel` (or `StackChannel`) hands out at most one `Consumer` (`StackConsumer`) at a time, whose methods also take `&mut self`. See INV-CH-02. `StackRing`'s consumer methods take `&self` (it is `Sync`, and `StackChannel::get_ring` hands out `&StackRing`), so each is an `unsafe fn` (`peek`, `advance`, `consume_batch`, `consume_batch_owned`, `consume_up_to`) whose contract requires every consumer call on the ring to be ordered by happens-before with every other: one thread, or a Release/Acquire hand-off such as `StackChannel::consumer`. Calls that merely do not overlap in time are not enough, since a stale `head` load could then move `head` backwards.
+
+#### Metrics counters (INV-SW-01, INV-SW-02)
+
+The producer's metrics counters are producer-owned fields (INV-SW-01) and the consumer's are consumer-owned (INV-SW-02), enforced as for `tail` (see INV-SW-01's **Enforced by**) and `head` (above). Because each counter has one writer, an add is a `Relaxed` load and a `Relaxed` store, not a read-modify-write. A second writer would lose counts (wrong, but not undefined behavior); `tests/loom_tests.rs` shows both cases (`loom_single_writer_counter`, `loom_counter_two_writers_lose_a_count`).
 
 ### INV-SW-03: Buffer Slot Ownership
 ```
