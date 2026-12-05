@@ -8,8 +8,9 @@
 //! They cover every consume loop: the four on `Ring` (through `Consumer`)
 //! and the three on `StackRing` (through `StackConsumer`), plus a batch
 //! limit below the items available, a panic in `T::drop` instead of the
-//! handler, a batch that wraps the end of the buffer, and the receive
-//! metrics after a panic. Items own a `Box`,
+//! handler, a batch that wraps the end of the buffer (panicking after the
+//! wrap, and before it with the rest of the batch still to come), and the
+//! receive metrics after a panic. Items own a `Box`,
 //! so under Miri a double drop is also reported as a double free:
 //!
 //! ```text
@@ -30,8 +31,14 @@ const PANIC_AT: u64 = 2;
 const CAPACITY: u64 = 8;
 
 /// Fillers pushed and consumed before the test items, so that the test batch
-/// starts at slot 6 and wraps past the end of the buffer.
+/// starts at slot 6 and wraps past the end of the buffer. Item `PANIC_AT`
+/// lands in slot 0, so the panic comes in the second contiguous run.
 const WRAP_SKIP: u64 = CAPACITY - PANIC_AT;
+
+/// As `WRAP_SKIP`, but the batch starts at slot 5: item `PANIC_AT` is in the
+/// last slot of the first run, and item 3 waits in slot 0 for a second run
+/// that the panic cuts off.
+const WRAP_SKIP_PANIC_FIRST_RUN: u64 = CAPACITY - PANIC_AT - 1;
 
 /// An item that owns heap memory and counts its drops.
 struct Item {
@@ -309,6 +316,24 @@ fn heap_wrapped_batch_panic_drops_once() {
     assert_eq!(drops.load(Ordering::Relaxed), ITEMS as usize);
 }
 
+/// A panic in the first run of a wrapped batch: `head` stops at the end of the
+/// buffer and the item in slot 0 is delivered by the next consume.
+#[test]
+fn heap_wrapped_batch_panic_before_wrap_drops_once() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let channel = heap_channel_with(&drops, false, WRAP_SKIP_PANIC_FIRST_RUN, false);
+    let seen = consume_until_panic(|seen| {
+        let mut consumer = channel.consumer().expect("take the consumer");
+        consumer.consume_all_owned(|item| {
+            seen.push(*item.value);
+            panic_at(*item.value);
+        });
+    });
+    check_after_panic(&seen, &drops, || heap_drain(&channel));
+    drop(channel);
+    assert_eq!(drops.load(Ordering::Relaxed), ITEMS as usize);
+}
+
 /// The receive metrics count the items moved out before the panic, so they
 /// stay in step with `head`.
 #[test]
@@ -481,6 +506,23 @@ mod stack {
         let seen = consume_until_panic(|seen| {
             let mut consumer = channel.consumer().expect("take the consumer");
             consumer.consume_all(|item| {
+                seen.push(*item.value);
+                panic_at(*item.value);
+            });
+        });
+        check_after_panic(&seen, &drops, || stack_drain(&channel));
+        drop(channel);
+        assert_eq!(drops.load(Ordering::Relaxed), ITEMS as usize);
+    }
+
+    /// As [`super::heap_wrapped_batch_panic_before_wrap_drops_once`].
+    #[test]
+    fn stack_wrapped_batch_panic_before_wrap_drops_once() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let channel = stack_channel_with(&drops, WRAP_SKIP_PANIC_FIRST_RUN, false);
+        let seen = consume_until_panic(|seen| {
+            let mut consumer = channel.consumer().expect("take the consumer");
+            consumer.consume_all_owned(|item| {
                 seen.push(*item.value);
                 panic_at(*item.value);
             });

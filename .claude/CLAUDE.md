@@ -120,7 +120,7 @@ Pedantic baseline. Workspace `Cargo.toml` allows: `cast_possible_truncation`, `c
 
 | Flag | Crate | Effect |
 |------|-------|--------|
-| `stack-ring` | ringmpsc-rs | `StackRing`/`StackChannel` — inline buffer, compile-time capacity. Was 2.1× faster than heap for SPSC on M1 (`a2affaf`); today's `stack_vs_heap` gives heap a vectorized write loop and stack doesn't, so heap measures ahead (README) |
+| `stack-ring` | ringmpsc-rs | `StackRing`/`StackChannel` — inline buffer, compile-time capacity. Was 2.1× faster than heap for SPSC on M1 (`a2affaf`). Since #68 (vectorized drain, aligned buffer) stack leads for SPSC on M5 Pro (1.47×), and heap leads or ties at 4P and 8P (README) |
 | `loom` | ringmpsc-rs | Replace std atomics with loom for exhaustive concurrency testing |
 | `quint-mbt` | ringmpsc-rs | Model-based tests driven by Quint spec + ITF traces |
 | `allocator-api` | ringmpsc-rs | Nightly custom allocator API (`cargo +nightly test ... --features allocator-api`; the pinned stable toolchain rejects it) |

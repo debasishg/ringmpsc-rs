@@ -1,7 +1,8 @@
 use crate::allocator::{BufferAllocator, HeapAllocator};
 use crate::invariants::{
-    assert_head_not_past_tail, debug_assert_bounded_count, debug_assert_initialized_read,
-    debug_assert_monotonic, debug_assert_no_wrap, debug_assert_slot_in_bounds,
+    assert_head_not_past_tail, debug_assert_bounded_count, debug_assert_drained,
+    debug_assert_initialized_read, debug_assert_monotonic, debug_assert_no_wrap,
+    debug_assert_slot_in_bounds,
 };
 use crate::{Backoff, Config, Metrics, Reservation};
 use std::cell::UnsafeCell;
@@ -796,44 +797,78 @@ impl<T, A: BufferAllocator> Ring<T, A> {
             return 0;
         }
 
-        let mask = self.mask();
-        // Publishes `head` past every item moved out, even if the handler
-        // unwinds (INV-DROP-03).
+        // SAFETY: the caller upholds consumer exclusivity, and `[head, tail)`
+        // was published by the producer: the Acquire load of `tail` above
+        // synchronizes with its Release store (INV-INIT-01).
+        unsafe { self.drain_shared(head, tail, |item| handler(&item)) };
+        avail
+    }
+
+    /// Moves the items in `[head, end)` out of the ring, in order, hands each
+    /// to `handler`, and publishes `head = end` with one Release store.
+    ///
+    /// The range wraps the end of the buffer at most once, so it is at most
+    /// two contiguous runs: from `head` to the end of the buffer, then from
+    /// slot 0. Each run is a counted loop over consecutive slots with no
+    /// per-item masking, which lets the compiler vectorize the copy (#60).
+    ///
+    /// A [`ConsumedHead`] guard tracks progress, so if `handler` or `T::drop`
+    /// panics, `head` still moves past every item already moved out
+    /// (INV-DROP-03), and the metrics, when enabled, count them.
+    ///
+    /// # Safety
+    ///
+    /// No other consumer call on this ring may run while this one does, `head`
+    /// must be the ring's current `head`, and `[head, end)` must lie within
+    /// `[head, tail)` for a `tail` this thread loaded with Acquire, so every
+    /// slot in it holds an item the producer published (INV-INIT-01).
+    /// `head <= end` must hold as plain `u64` values, which INV-SEQ-03 (no
+    /// sequence wraps past `u64::MAX`) guarantees: `read_window` compares
+    /// them unwrapped, so a wrapped range would read as empty.
+    #[inline]
+    unsafe fn drain_shared<F>(&self, head: u64, end: u64, mut handler: F)
+    where
+        F: FnMut(T),
+    {
+        let cap = self.capacity();
         let mut consumed = ConsumedHead::new(
             &self.head,
             head,
             self.config.enable_metrics.then_some(&self.metrics),
         );
 
-        // Process all available items (no atomics in loop!)
-        while consumed.pos() != tail {
-            let pos = consumed.pos();
-            // INV-INIT-01: Verify we're reading from initialized range
-            debug_assert_initialized_read!(pos, head, tail);
-
-            let idx = crate::window::slot_index(pos, mask);
-            // SAFETY: Buffer access is safe because:
-            // 1. idx is within bounds (INV-MEM-02) [lean: slot_index_spec]
-            // 2. Items in [head, tail) were fully written by producer
-            // 3. The Acquire load on tail synchronizes with producer's Release store
-            // 4. assume_init_read moves ownership out - item will be dropped after handler
-            // 5. Only consumer reads these slots; `consumed` publishes head past this
-            //    slot before any user code runs, so the slot is never read or dropped
-            //    again, even on unwind (INV-DROP-03)
-            // 6. Reading through `slot()` copies the one slot out without
-            //    forming a reference that spans slots the producer owns.
-            let item = unsafe { self.slot(idx).read().assume_init() };
-            // The item has left the ring; count it before user code can unwind.
-            consumed.advance();
-            handler(&item);
-            // `item` is dropped here, ensuring proper cleanup for T: Drop
+        // At most two iterations: `read_window` returns the run from
+        // `consumed.pos()` to `end` or to the end of the buffer, whichever
+        // comes first, and `None` once `consumed.pos() == end`.
+        while let Some((idx, len)) = crate::window::read_window(consumed.pos(), end, cap) {
+            // SAFETY: `idx + len <= cap` [lean: read_window_spec], so the run
+            // `idx..idx + len` lies in the buffer (INV-MEM-02).
+            let run = unsafe { self.slot(idx) };
+            for k in 0..len {
+                // INV-INIT-01: Verify we're reading from initialized range
+                debug_assert_initialized_read!(consumed.pos(), head, end);
+                // SAFETY:
+                // 1. `idx + k < idx + len <= cap`, so `run.add(k)` is a slot
+                //    in the buffer (INV-MEM-02) [lean: read_window_spec].
+                // 2. The slot's sequence number `consumed.pos()` is in
+                //    `[head, end)`, part of `[head, tail)`, so the producer
+                //    wrote and published it (INV-INIT-01, per the caller).
+                // 3. Reading moves the item out. `consumed` advances past the
+                //    slot before any user code runs, so the slot is never
+                //    read or dropped again, even on unwind (INV-DROP-03).
+                // 4. Reading through the raw slot pointer copies one slot out
+                //    without forming a reference that spans slots the
+                //    producer owns.
+                let item = unsafe { run.add(k).read().assume_init() };
+                consumed.advance();
+                handler(item);
+            }
         }
+        // INV-SEQ-03: every item in `[head, end)` was moved out.
+        debug_assert_drained!(consumed.pos(), end);
 
-        // Single atomic update for entire batch: `consumed.pos() == tail`.
-        // Also counts the batch in the metrics, when enabled.
-        drop(consumed);
-
-        avail
+        // Dropping `consumed` stores `head = end` (Release) and counts the
+        // batch in the metrics, when enabled.
     }
 
     /// Process ALL available items with a single head update, transferring ownership.
@@ -890,42 +925,10 @@ impl<T, A: BufferAllocator> Ring<T, A> {
             return 0;
         }
 
-        let mask = self.mask();
-        // Publishes `head` past every item moved out, even if the handler
-        // unwinds (INV-DROP-03).
-        let mut consumed = ConsumedHead::new(
-            &self.head,
-            head,
-            self.config.enable_metrics.then_some(&self.metrics),
-        );
-
-        // Process all available items (no atomics in loop!)
-        while consumed.pos() != tail {
-            let pos = consumed.pos();
-            // INV-INIT-01: Verify we're reading from initialized range
-            debug_assert_initialized_read!(pos, head, tail);
-
-            let idx = crate::window::slot_index(pos, mask);
-            // SAFETY: Buffer access is safe because:
-            // 1. idx is within bounds (INV-MEM-02) [lean: slot_index_spec]
-            // 2. Items in [head, tail) were fully written by producer
-            // 3. The Acquire load on tail synchronizes with producer's Release store
-            // 4. assume_init_read moves ownership out - handler takes ownership
-            // 5. Only consumer reads these slots; `consumed` publishes head past this
-            //    slot before any user code runs, so the slot is never read or dropped
-            //    again, even on unwind (INV-DROP-03)
-            // 6. Reading through `slot()` copies the one slot out without
-            //    forming a reference that spans slots the producer owns.
-            let item = unsafe { self.slot(idx).read().assume_init() };
-            // The item has left the ring; count it before user code can unwind.
-            consumed.advance();
-            handler(item); // Transfer ownership to handler
-        }
-
-        // Single atomic update for entire batch: `consumed.pos() == tail`.
-        // Also counts the batch in the metrics, when enabled.
-        drop(consumed);
-
+        // SAFETY: the caller upholds consumer exclusivity, and `[head, tail)`
+        // was published by the producer: the Acquire load of `tail` above
+        // synchronizes with its Release store (INV-INIT-01).
+        unsafe { self.drain_shared(head, tail, &mut handler) };
         avail
     }
 
@@ -967,44 +970,12 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         }
 
         let to_consume = crate::window::consume_count(avail, max_items);
-        let mask = self.mask();
         let end = head.wrapping_add(to_consume as u64);
-        // Publishes `head` past every item moved out, even if the handler
-        // unwinds (INV-DROP-03).
-        let mut consumed = ConsumedHead::new(
-            &self.head,
-            head,
-            self.config.enable_metrics.then_some(&self.metrics),
-        );
-
-        // Process up to max_items
-        while consumed.pos() != end {
-            let pos = consumed.pos();
-            // INV-INIT-01: Verify we're reading from initialized range
-            debug_assert_initialized_read!(pos, head, tail);
-
-            let idx = crate::window::slot_index(pos, mask);
-            // SAFETY: Buffer access is safe because:
-            // 1. idx is within bounds (INV-MEM-02) [lean: slot_index_spec]
-            // 2. Items in [head, tail) were fully written by producer
-            // 3. The Acquire load on tail synchronizes with producer's Release store
-            // 4. assume_init_read moves ownership out - item will be dropped after handler
-            // 5. Only consumer reads these slots; `consumed` publishes head past this
-            //    slot before any user code runs, so the slot is never read or dropped
-            //    again, even on unwind (INV-DROP-03)
-            // 6. Reading through `slot()` copies the one slot out without
-            //    forming a reference that spans slots the producer owns.
-            let item = unsafe { self.slot(idx).read().assume_init() };
-            // The item has left the ring; count it before user code can unwind.
-            consumed.advance();
-            handler(&item);
-            // `item` is dropped here, ensuring proper cleanup for T: Drop
-        }
-
-        // Single atomic update for the batch: `consumed.pos() == end`.
-        // Also counts the batch in the metrics, when enabled.
-        drop(consumed);
-
+        // SAFETY: the caller upholds consumer exclusivity, and `[head, end)`
+        // lies in `[head, tail)`, which the producer published: the Acquire
+        // load of `tail` above synchronizes with its Release store
+        // (INV-INIT-01).
+        unsafe { self.drain_shared(head, end, |item| handler(&item)) };
         to_consume
     }
 
@@ -1048,43 +1019,12 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         }
 
         let to_consume = crate::window::consume_count(avail, max_items);
-        let mask = self.mask();
         let end = head.wrapping_add(to_consume as u64);
-        // Publishes `head` past every item moved out, even if the handler
-        // unwinds (INV-DROP-03).
-        let mut consumed = ConsumedHead::new(
-            &self.head,
-            head,
-            self.config.enable_metrics.then_some(&self.metrics),
-        );
-
-        // Process up to max_items
-        while consumed.pos() != end {
-            let pos = consumed.pos();
-            // INV-INIT-01: Verify we're reading from initialized range
-            debug_assert_initialized_read!(pos, head, tail);
-
-            let idx = crate::window::slot_index(pos, mask);
-            // SAFETY: Buffer access is safe because:
-            // 1. idx is within bounds (INV-MEM-02) [lean: slot_index_spec]
-            // 2. Items in [head, tail) were fully written by producer
-            // 3. The Acquire load on tail synchronizes with producer's Release store
-            // 4. assume_init_read moves ownership out - handler takes ownership
-            // 5. Only consumer reads these slots; `consumed` publishes head past this
-            //    slot before any user code runs, so the slot is never read or dropped
-            //    again, even on unwind (INV-DROP-03)
-            // 6. Reading through `slot()` copies the one slot out without
-            //    forming a reference that spans slots the producer owns.
-            let item = unsafe { self.slot(idx).read().assume_init() };
-            // The item has left the ring; count it before user code can unwind.
-            consumed.advance();
-            handler(item); // Transfer ownership to handler
-        }
-
-        // Single atomic update for the batch: `consumed.pos() == end`.
-        // Also counts the batch in the metrics, when enabled.
-        drop(consumed);
-
+        // SAFETY: the caller upholds consumer exclusivity, and `[head, end)`
+        // lies in `[head, tail)`, which the producer published: the Acquire
+        // load of `tail` above synchronizes with its Release store
+        // (INV-INIT-01).
+        unsafe { self.drain_shared(head, end, &mut handler) };
         to_consume
     }
 
