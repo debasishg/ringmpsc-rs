@@ -64,7 +64,7 @@ use crate::invariants::debug_assert_fifo_count;
 use std::cell::Cell;
 use std::marker::PhantomData;
 use crate::registry::{ClaimError, Registry};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(debug_assertions)]
 use std::sync::atomic::AtomicU64;
 use thiserror::Error;
@@ -112,6 +112,8 @@ pub enum StackChannelError {
 /// │ Atomic state                                           │
 /// │   registry: Registry (count + closed bit)              │
 /// │   closed: AtomicBool (set after rings close)           │
+/// │   consumer_taken: AtomicBool                           │
+/// │   next_start: AtomicUsize (consume_all_up_to rotation) │
 /// ├────────────────────────────────────────────────────────┤
 /// │ Ring array (inline, P × StackRing<T, N>)               │
 /// │   rings[0]: StackRing<T, N>                            │
@@ -130,6 +132,11 @@ pub struct StackChannel<T, const N: usize, const P: usize> {
     /// Set while a [`StackConsumer`] exists. At most one can, which is what
     /// makes the rings single-consumer.
     consumer_taken: AtomicBool,
+    /// Ring that the next `consume_all_up_to` call drains first. Kept here,
+    /// not in [`StackConsumer`], so the rotation carries over when a consumer
+    /// is dropped and taken again; see the heap channel's field of the same
+    /// name (#60).
+    next_start: AtomicUsize,
     /// Array of SPSC rings, one per producer slot
     rings: [StackRing<T, N>; P],
     /// Per-producer consumption count for FIFO verification (debug only)
@@ -184,6 +191,7 @@ impl<T, const N: usize, const P: usize> StackChannel<T, N, P> {
             registry: Registry::new(),
             closed: AtomicBool::new(false),
             consumer_taken: AtomicBool::new(false),
+            next_start: AtomicUsize::new(0),
             // Initialize P rings using const evaluation
             rings: [const { StackRing::new() }; P],
             // Initialize P consumption counters (debug only)
@@ -291,10 +299,7 @@ impl<T, const N: usize, const P: usize> StackChannel<T, N, P> {
         if self.consumer_taken.swap(true, Ordering::Acquire) {
             return Err(StackChannelError::ConsumerTaken);
         }
-        Ok(StackConsumer {
-            channel: self,
-            next_start: 0,
-        })
+        Ok(StackConsumer { channel: self })
     }
 
     /// Get a reference to a specific producer's ring.
@@ -378,9 +383,6 @@ impl<T, const N: usize, const P: usize> Default for StackChannel<T, N, P> {
 /// ```
 pub struct StackConsumer<'a, T, const N: usize, const P: usize> {
     channel: &'a StackChannel<T, N, P>,
-    /// Ring that the next `consume_all_up_to` call drains first; see
-    /// [`Consumer`](crate::Consumer)'s field of the same name (#60).
-    next_start: usize,
 }
 
 impl<T, const N: usize, const P: usize> StackConsumer<'_, T, N, P> {
@@ -478,7 +480,12 @@ impl<T, const N: usize, const P: usize> StackConsumer<'_, T, N, P> {
     /// Useful for real-world processing to limit batch size and avoid
     /// long pauses. Each call starts one ring later than the call before
     /// (ring 0, then 1, and so on, wrapping), so when `max_total` runs out
-    /// before every ring is drained, no ring is always last.
+    /// before every ring is drained, no ring is always last. Items from one
+    /// producer still arrive in order (INV-CH-03). The channel keeps the
+    /// position, so it carries over when a `StackConsumer` is dropped and
+    /// taken again. With two or more producers registered it moves on every
+    /// call, including one that consumes nothing because `max_total` is 0 or
+    /// every ring is empty.
     ///
     /// # Example
     ///
@@ -498,7 +505,7 @@ impl<T, const N: usize, const P: usize> StackConsumer<'_, T, N, P> {
 
         let channel = self.channel;
         let rings = &channel.rings[..count];
-        crate::channel::for_each_ring_rotating(rings, &mut self.next_start, |_producer_id, ring| {
+        crate::channel::for_each_ring_rotating(rings, &channel.next_start, |_producer_id, ring| {
             if total >= max_total {
                 return false;
             }
@@ -803,6 +810,32 @@ mod tests {
         seen.clear();
         assert_eq!(consumer.consume_all_up_to(100, |v| seen.push(*v)), 8);
         assert_eq!(seen, vec![2, 3, 4, 5, 6, 7, 102, 103]);
+    }
+
+    /// The rotation survives the consumer being dropped and taken again: it
+    /// lives in the channel, not in the `StackConsumer` (#60).
+    #[test]
+    fn consume_all_up_to_rotation_survives_consumer_retake() {
+        let channel = StackChannel::<u64, 16, 2>::new();
+        let p0 = channel.register().expect("producer 0");
+        let p1 = channel.register().expect("producer 1");
+        for v in 0..4 {
+            assert!(p0.push(v));
+        }
+        for v in 100..104 {
+            assert!(p1.push(v));
+        }
+
+        let take_two = || {
+            let mut seen = Vec::new();
+            let mut consumer = channel.consumer().expect("take the consumer");
+            assert_eq!(consumer.consume_all_up_to(2, |v| seen.push(*v)), 2);
+            seen
+        };
+        assert_eq!(take_two(), vec![0, 1]);
+        assert_eq!(take_two(), vec![100, 101], "a new consumer starts at ring 1");
+        assert_eq!(take_two(), vec![2, 3]);
+        assert_eq!(take_two(), vec![102, 103]);
     }
 
     #[test]

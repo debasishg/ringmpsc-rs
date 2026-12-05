@@ -153,6 +153,24 @@ macro_rules! debug_assert_no_wrap {
     };
 }
 
+/// Assert that a drain moved out every item in `[head, end)`.
+///
+/// **Invariant**: sequences never wrap past `u64::MAX` (INV-SEQ-03). The drain
+/// helpers walk `[head, end)` with `window::read_window`, which compares
+/// sequences as plain `u64`, so a range that did wrap would read as empty:
+/// the drain would stop short while its caller reports the whole batch.
+///
+/// Used in: `Ring::drain_shared()`, `StackRing::drain()` after the loop
+macro_rules! debug_assert_drained {
+    ($pos:expr, $end:expr) => {
+        debug_assert_eq!(
+            $pos, $end,
+            "INV-SEQ-03 violated: drain stopped at seq {} short of {} (sequence wrapped?)",
+            $pos, $end
+        )
+    };
+}
+
 // =============================================================================
 // INV-INIT-01: Initialized Range Check
 // =============================================================================
@@ -410,6 +428,7 @@ pub(crate) use assert_head_not_past_tail;
 pub(crate) use debug_assert_initialized_read;
 pub(crate) use debug_assert_monotonic;
 pub(crate) use debug_assert_no_wrap;
+pub(crate) use debug_assert_drained;
 pub(crate) use debug_assert_registered_bound;
 pub(crate) use debug_assert_section_was_open;
 pub(crate) use debug_assert_gate_not_reentered;

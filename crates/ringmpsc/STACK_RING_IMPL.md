@@ -25,22 +25,24 @@ A standalone single-producer single-consumer ring buffer with compile-time capac
 ```rust
 #[repr(C)]
 pub struct StackRing<T, const N: usize> {
-    // === Producer hot path (128-byte aligned) ===
-    tail: CacheAligned<AtomicU64>,
-    cached_head: UnsafeCell<u64>,
-    closed: AtomicBool, // read by the producer on every reserve
+    // === Producer ===
+    tail: CacheAligned<AtomicU64>,   // bytes 0..128, alone
+    cached_head: UnsafeCell<u64>,    // bytes 128..256, with `closed`
+    closed: AtomicBool,              // read by the producer on every reserve
 
-    // === Consumer hot path (128-byte aligned) ===
-    head: CacheAligned<AtomicU64>,
-    cached_tail: UnsafeCell<u64>,
+    // === Consumer ===
+    head: CacheAligned<AtomicU64>,   // bytes 256..384, alone
+    cached_tail: UnsafeCell<u64>,    // bytes 384..512
 
-    // === Buffer (128-byte aligned, inline, no pointer indirection) ===
+    // === Buffer (from byte 512, inline, no pointer indirection) ===
     buffer: CacheAligned<[UnsafeCell<MaybeUninit<T>>; N]>,
 }
 ```
 
-`closed` sits with the producer, its hot reader, rather than on the line the
-consumer writes `cached_tail` to (#48). The buffer starts on its own 128-byte
+`CacheAligned` pads `tail` and `head` to a full 128-byte block each, so the
+plain fields after them start the next block. `closed` sits with
+`cached_head`, next to its hot reader, the producer, rather than on the line
+the consumer writes `cached_tail` to (#48). The buffer starts on its own 128-byte
 block, so the consumer's writes don't share a line with slot 0, and vector
 loads and stores over the slots don't straddle cache lines (#60).
 

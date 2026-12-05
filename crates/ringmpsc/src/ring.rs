@@ -1,7 +1,8 @@
 use crate::allocator::{BufferAllocator, HeapAllocator};
 use crate::invariants::{
-    assert_head_not_past_tail, debug_assert_bounded_count, debug_assert_initialized_read,
-    debug_assert_monotonic, debug_assert_no_wrap, debug_assert_slot_in_bounds,
+    assert_head_not_past_tail, debug_assert_bounded_count, debug_assert_drained,
+    debug_assert_initialized_read, debug_assert_monotonic, debug_assert_no_wrap,
+    debug_assert_slot_in_bounds,
 };
 use crate::{Backoff, Config, Metrics, Reservation};
 use std::cell::UnsafeCell;
@@ -821,6 +822,9 @@ impl<T, A: BufferAllocator> Ring<T, A> {
     /// must be the ring's current `head`, and `[head, end)` must lie within
     /// `[head, tail)` for a `tail` this thread loaded with Acquire, so every
     /// slot in it holds an item the producer published (INV-INIT-01).
+    /// `head <= end` must hold as plain `u64` values, which INV-SEQ-03 (no
+    /// sequence wraps past `u64::MAX`) guarantees: `read_window` compares
+    /// them unwrapped, so a wrapped range would read as empty.
     #[inline]
     unsafe fn drain_shared<F>(&self, head: u64, end: u64, mut handler: F)
     where
@@ -860,6 +864,8 @@ impl<T, A: BufferAllocator> Ring<T, A> {
                 handler(item);
             }
         }
+        // INV-SEQ-03: every item in `[head, end)` was moved out.
+        debug_assert_drained!(consumed.pos(), end);
 
         // Dropping `consumed` stores `head = end` (Release) and counts the
         // batch in the metrics, when enabled.

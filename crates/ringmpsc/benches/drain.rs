@@ -89,9 +89,11 @@ fn bench_stack(c: &mut Criterion) {
     fn fill(ring: &StackRing<u32, CAP>, count: usize) {
         let mut done = 0;
         while done < count {
-            // Safety: the bench thread is each ring's only producer and only
-            // consumer (producer contract rule 1, consumer contract), and
-            // writes only the `len` slots the reservation returned.
+            // Safety: the bench thread makes every producer call on each
+            // ring, so they are ordered (INV-SW-01), and it writes only the
+            // `len` slots the reservation returned, which may be fewer than
+            // asked for (INV-RES-01) and are free, so no item is overwritten
+            // (INV-INIT-02).
             unsafe {
                 let (ptr, len) = ring
                     .reserve(count - done)
@@ -114,7 +116,9 @@ fn bench_stack(c: &mut Criterion) {
                 (0..RINGS).map(|_| Box::new(StackRing::new())).collect();
             for ring in &rings {
                 fill(ring, offset);
-                // Safety: as in `fill`, the bench thread is the only consumer.
+                // Safety: the bench thread makes every consumer call on the
+                // ring (INV-SW-02), and the slots consumed were committed by
+                // `fill` (INV-INIT-01).
                 unsafe { ring.consume_batch(|_| {}) };
             }
 
@@ -127,8 +131,9 @@ fn bench_stack(c: &mut Criterion) {
                     }
                     let start = Instant::now();
                     for ring in &rings {
-                        // Safety: as in `fill`, the bench thread is the only
-                        // consumer.
+                        // Safety: as above, the bench thread is the ring's
+                        // only consumer (INV-SW-02), and `fill` committed
+                        // every slot consumed (INV-INIT-01).
                         let n = unsafe { ring.consume_batch(|x| sum = sum.wrapping_add(*x)) };
                         debug_assert_eq!(n, CAP);
                     }

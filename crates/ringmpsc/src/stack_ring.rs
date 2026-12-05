@@ -49,8 +49,9 @@
 //! For larger buffers, use the heap-based [`Ring<T>`] or `Box<StackRing<T, N>>`.
 
 use crate::invariants::{
-    assert_head_not_past_tail, debug_assert_bounded_count, debug_assert_initialized_read,
-    debug_assert_monotonic, debug_assert_no_wrap, debug_assert_slot_in_bounds,
+    assert_head_not_past_tail, debug_assert_bounded_count, debug_assert_drained,
+    debug_assert_initialized_read, debug_assert_monotonic, debug_assert_no_wrap,
+    debug_assert_slot_in_bounds,
 };
 
 use crate::ring::ConsumedHead;
@@ -107,20 +108,26 @@ impl<T> std::ops::DerefMut for CacheAligned<T> {
 ///
 /// # Memory Layout
 ///
-/// The struct is laid out with hot fields separated by 128 bytes:
+/// `tail`, `head` and `buffer` are each 128-byte aligned (`CacheAligned`), so
+/// `tail` and `head` fill a 128-byte block each, and the plain fields after
+/// them share the next block:
 ///
 /// ```text
 /// ┌────────────────────────────────────────────────────────────────────┐
-/// │ Producer hot (128B aligned)                                        │
+/// │ Bytes 0..128: producer hot                                         │
 /// │   tail: AtomicU64          ← Producer writes, Consumer reads       │
+/// ├────────────────────────────────────────────────────────────────────┤
+/// │ Bytes 128..256: producer side                                      │
 /// │   cached_head: u64         ← Producer-local cache                  │
 /// │   closed: AtomicBool       ← Producer reads on every reserve       │
 /// ├────────────────────────────────────────────────────────────────────┤
-/// │ Consumer hot (128B aligned)                                        │
+/// │ Bytes 256..384: consumer hot                                       │
 /// │   head: AtomicU64          ← Consumer writes, Producer reads       │
+/// ├────────────────────────────────────────────────────────────────────┤
+/// │ Bytes 384..512: consumer side                                      │
 /// │   cached_tail: u64         ← Consumer-local cache                  │
 /// ├────────────────────────────────────────────────────────────────────┤
-/// │ Data buffer (128B aligned, inline, no pointer indirection)         │
+/// │ Bytes 512..: data buffer (inline, no pointer indirection)          │
 /// │   [UnsafeCell<MaybeUninit<T>>; N]                                  │
 /// └────────────────────────────────────────────────────────────────────┘
 /// ```
@@ -175,7 +182,8 @@ impl<T> std::ops::DerefMut for CacheAligned<T> {
 /// changes nothing (rule 2).
 #[repr(C)]
 pub struct StackRing<T, const N: usize> {
-    // === PRODUCER HOT === (128-byte aligned)
+    // === PRODUCER === `tail` fills bytes 0..128; `cached_head` and `closed`
+    // share bytes 128..256.
     /// Tail sequence number (written by producer, read by consumer)
     tail: CacheAligned<AtomicU64>,
     /// Producer's cached view of head (avoids cross-core reads)
@@ -184,13 +192,14 @@ pub struct StackRing<T, const N: usize> {
     /// so it shares the producer's block, not the consumer's (#48).
     closed: AtomicBool,
 
-    // === CONSUMER HOT === (128-byte aligned)
+    // === CONSUMER === `head` fills bytes 256..384; `cached_tail` is in
+    // bytes 384..512.
     /// Head sequence number (written by consumer, read by producer)
     head: CacheAligned<AtomicU64>,
     /// Consumer's cached view of tail (avoids cross-core reads)
     cached_tail: UnsafeCell<u64>,
 
-    // === DATA BUFFER === (inline, no heap allocation; 128-byte aligned)
+    // === DATA BUFFER === from byte 512 (inline, no heap allocation)
     /// The ring buffer storage, embedded directly in the struct.
     /// Uses `UnsafeCell<MaybeUninit<T>>` for interior mutability without
     /// requiring `T: Default`. Aligned to 128 bytes so it starts on its own
@@ -721,6 +730,8 @@ impl<T, const N: usize> StackRing<T, N> {
     /// `head` is the ring's current `head`, and `[head, end)` lies within
     /// `[head, tail)` for a `tail` this thread loaded with Acquire, so every
     /// slot in it holds an item the producer published (INV-INIT-01).
+    /// `head <= end` must hold as plain `u64` values, which INV-SEQ-03
+    /// guarantees (see `Ring::drain_shared`).
     #[inline]
     unsafe fn drain<F>(&self, head: u64, end: u64, mut handler: F)
     where
@@ -751,6 +762,8 @@ impl<T, const N: usize> StackRing<T, N> {
                 handler(item);
             }
         }
+        // INV-SEQ-03: every item in `[head, end)` was moved out.
+        debug_assert_drained!(consumed.pos(), end);
 
         // Dropping `consumed` stores `head = end` (Release).
     }
@@ -810,11 +823,18 @@ mod tests {
 
     /// The buffer starts on its own 128-byte block, and `closed` sits in the
     /// producer's block, away from the consumer's `cached_tail` (#48, #60).
+    /// Also pins the offsets drawn in `StackRing`'s layout diagram.
     #[test]
     fn layout_keeps_buffer_aligned_and_closed_with_producer() {
         use std::mem::offset_of;
 
         fn check<T, const N: usize>() {
+            assert_eq!(offset_of!(StackRing<T, N>, tail), 0);
+            assert_eq!(offset_of!(StackRing<T, N>, cached_head), 128);
+            assert_eq!(offset_of!(StackRing<T, N>, head), 256);
+            assert_eq!(offset_of!(StackRing<T, N>, cached_tail), 384);
+            assert_eq!(offset_of!(StackRing<T, N>, buffer), 512);
+
             let block = |offset: usize| offset / 128;
             let buffer = offset_of!(StackRing<T, N>, buffer);
             assert_eq!(buffer % 128, 0, "buffer is 128-byte aligned");
@@ -831,7 +851,8 @@ mod tests {
             assert!(offset_of!(StackRing<T, N>, closed) < offset_of!(StackRing<T, N>, head));
 
             let ring = Box::new(StackRing::<T, N>::new());
-            // Safety: 0 < N; the pointer is only compared, never dereferenced.
+            // Safety: `0 < N`, so slot 0 is in the buffer (INV-MEM-02); the
+            // pointer is only compared, never dereferenced.
             let first = unsafe { ring.slot_ptr(0) };
             assert_eq!(first as usize % 128, 0, "slot 0 is 128-byte aligned in memory");
         }
