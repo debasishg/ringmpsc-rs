@@ -394,15 +394,12 @@ impl<T, A: BufferAllocator> Consumer<T, A> {
     {
         let mut total = 0;
         let count = self.inner.registry.count();
-        let Some(start) = rotate_start(&mut self.next_start, count) else {
-            return 0;
-        };
-
-        for producer_id in (start..count).chain(0..start) {
+        let inner = &*self.inner;
+        let rings = &inner.rings[..count];
+        for_each_ring_rotating(rings, &mut self.next_start, |_producer_id, ring| {
             if total >= max_total {
-                break;
+                return false;
             }
-            let ring = &self.inner.rings[producer_id];
             let remaining = max_total - total;
             // SAFETY: `&mut self` is exclusive and a channel has at most one
             // `Consumer`, so no other consumer call on this ring can be running.
@@ -411,14 +408,15 @@ impl<T, A: BufferAllocator> Consumer<T, A> {
             // INV-CH-03: Verify per-producer FIFO by tracking cumulative count
             #[cfg(debug_assertions)]
             {
-                let old_count = self.inner.consumed_counts[producer_id].load(Ordering::Relaxed);
+                let old_count = inner.consumed_counts[_producer_id].load(Ordering::Relaxed);
                 let new_count = old_count + consumed as u64;
-                debug_assert_fifo_count!(producer_id, old_count, new_count);
-                self.inner.consumed_counts[producer_id].store(new_count, Ordering::Relaxed);
+                debug_assert_fifo_count!(_producer_id, old_count, new_count);
+                inner.consumed_counts[_producer_id].store(new_count, Ordering::Relaxed);
             }
 
             total += consumed;
-        }
+            true
+        });
 
         total
     }
@@ -481,15 +479,12 @@ impl<T, A: BufferAllocator> Consumer<T, A> {
     {
         let mut total = 0;
         let count = self.inner.registry.count();
-        let Some(start) = rotate_start(&mut self.next_start, count) else {
-            return 0;
-        };
-
-        for producer_id in (start..count).chain(0..start) {
+        let inner = &*self.inner;
+        let rings = &inner.rings[..count];
+        for_each_ring_rotating(rings, &mut self.next_start, |_producer_id, ring| {
             if total >= max_total {
-                break;
+                return false;
             }
-            let ring = &self.inner.rings[producer_id];
             let remaining = max_total - total;
             // SAFETY: `&mut self` is exclusive and a channel has at most one
             // `Consumer`, so no other consumer call on this ring can be running.
@@ -498,16 +493,55 @@ impl<T, A: BufferAllocator> Consumer<T, A> {
             // INV-CH-03: Verify per-producer FIFO by tracking cumulative count
             #[cfg(debug_assertions)]
             {
-                let old_count = self.inner.consumed_counts[producer_id].load(Ordering::Relaxed);
+                let old_count = inner.consumed_counts[_producer_id].load(Ordering::Relaxed);
                 let new_count = old_count + consumed as u64;
-                debug_assert_fifo_count!(producer_id, old_count, new_count);
-                self.inner.consumed_counts[producer_id].store(new_count, Ordering::Relaxed);
+                debug_assert_fifo_count!(_producer_id, old_count, new_count);
+                inner.consumed_counts[_producer_id].store(new_count, Ordering::Relaxed);
             }
 
             total += consumed;
-        }
+            true
+        });
 
         total
+    }
+}
+
+/// Calls `visit(producer_id, ring)` for each ring, starting at the ring
+/// [`rotate_start`] picks from `next` and wrapping around, and stops early
+/// when `visit` returns `false`. Visits nothing if `rings` is empty.
+///
+/// With a single ring there is nothing to rotate, so it is visited directly
+/// and `next` is left alone. Rotating costs a few instructions per call,
+/// which measured ~3% at 256-item batches on an M1 (`throughput`'s
+/// `batch_sizes`, one producer); skipping it there brings that to ~1.5%
+/// (#60).
+#[inline]
+pub(crate) fn for_each_ring_rotating<R>(
+    rings: &[R],
+    next: &mut usize,
+    mut visit: impl FnMut(usize, &R) -> bool,
+) {
+    if let [ring] = rings {
+        visit(0, ring);
+        return;
+    }
+    let len = rings.len();
+    let Some(start) = rotate_start(next, len) else {
+        return;
+    };
+    let mut id = start;
+    while let Some(ring) = rings.get(id) {
+        if !visit(id, ring) {
+            return;
+        }
+        id += 1;
+        if id == len {
+            id = 0;
+        }
+        if id == start {
+            return;
+        }
     }
 }
 
@@ -515,14 +549,16 @@ impl<T, A: BufferAllocator> Consumer<T, A> {
 /// registered rings, and moves `next` on by one for the following call.
 /// `None` when no ring is registered.
 ///
-/// `count` only grows while a channel is open, so `next` may lag behind it;
-/// reducing modulo `count` keeps the start in range either way.
+/// Every call leaves `next < count`, and `count` only grows while a channel
+/// is open, so `next` is already in range on the following call. Comparing
+/// instead of taking `next % count` keeps an integer division off every
+/// call; if `next` were ever out of range, the rotation restarts at ring 0.
 #[inline]
 pub(crate) fn rotate_start(next: &mut usize, count: usize) -> Option<usize> {
     if count == 0 {
         return None;
     }
-    let start = *next % count;
+    let start = if *next < count { *next } else { 0 };
     *next = if start + 1 == count { 0 } else { start + 1 };
     Some(start)
 }

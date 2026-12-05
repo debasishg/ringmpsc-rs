@@ -77,6 +77,8 @@ Measured at `23f7561` (#68; its library code is the same as at `2b54adc`, on top
 
 Ranges: zero-copy 489–594 Melem/s, contention 4P 78–137 Melem/s. Most rows are within 3% of `d72909e`. Batch 256 and Batch 1024 are 4% and 2.5% lower; for Batch 256 none of the #68 runs (1.48–1.57) reached the slowest `d72909e` run (1.60).
 
+The Batch rows are the only ones that call `consume_all_up_to`, and the loss shrinks as the batch grows, so it is a fixed cost per call. Rerunning only `batch_sizes`, 5 times alternating with `d72909e`, traced it to #68's start-ring rotation: without the rotation the batch rows match `d72909e`. A follow-up commit in #68 makes the rotation cheaper. It compares instead of taking `next % count`, and skips the rotation when only one ring is registered. Before it, Batch 256 measured 4–5% and Batch 1024 2–4% below `d72909e` across these reruns; after it, 1.7% (1.608 vs 1.636 Gelem/s) and 0.6% (2.456 vs 2.470); Batch 4096 and 16384 are within 0.2%. The table above predates that commit.
+
 #### Stack vs Heap (`--features stack-ring --bench stack_vs_heap`)
 
 | Benchmark | Heap | Stack | Stack ÷ Heap | Stack at `d72909e` |

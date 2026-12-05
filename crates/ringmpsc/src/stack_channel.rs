@@ -495,15 +495,13 @@ impl<T, const N: usize, const P: usize> StackConsumer<'_, T, N, P> {
     {
         let count = self.channel.registry.count();
         let mut total = 0;
-        let Some(start) = crate::channel::rotate_start(&mut self.next_start, count) else {
-            return 0;
-        };
 
-        for producer_id in (start..count).chain(0..start) {
+        let channel = self.channel;
+        let rings = &channel.rings[..count];
+        crate::channel::for_each_ring_rotating(rings, &mut self.next_start, |_producer_id, ring| {
             if total >= max_total {
-                break;
+                return false;
             }
-            let ring = &self.channel.rings[producer_id];
             let remaining = max_total - total;
             // SAFETY: as in `consume_all`.
             let consumed = unsafe { ring.consume_up_to(remaining, &mut handler) };
@@ -511,14 +509,15 @@ impl<T, const N: usize, const P: usize> StackConsumer<'_, T, N, P> {
             // INV-CH-03: Verify per-producer FIFO by tracking cumulative count
             #[cfg(debug_assertions)]
             {
-                let old_count = self.channel.consumed_counts[producer_id].load(Ordering::Relaxed);
+                let old_count = channel.consumed_counts[_producer_id].load(Ordering::Relaxed);
                 let new_count = old_count + consumed as u64;
-                debug_assert_fifo_count!(producer_id, old_count, new_count);
-                self.channel.consumed_counts[producer_id].store(new_count, Ordering::Relaxed);
+                debug_assert_fifo_count!(_producer_id, old_count, new_count);
+                channel.consumed_counts[_producer_id].store(new_count, Ordering::Relaxed);
             }
 
             total += consumed;
-        }
+            true
+        });
 
         total
     }
