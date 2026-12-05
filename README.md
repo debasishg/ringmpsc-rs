@@ -55,63 +55,78 @@ Producer 3 ──→ [Ring 3] ──┘
 
 Criterion medians from `cargo bench -p ringmpsc-rs` (release build), plus the `bench_final` binary. The numbers depend a lot on how many performance cores the machine has, so each table names its machine and the commit it measured.
 
-### Apple M1 (MacBook Air, 16 GB) — November 2026
+### Apple M1 (MacBook Air, 16 GB) — December 2026
 
-Measured on `main` at `b1a26d8`, except Stack vs Heap, which is at `93a8199`. 4 performance and 4 efficiency cores. Runs with more than 4 busy threads (the 8-producer rows) spill onto the efficiency cores.
+Measured at `23f7561` (#68; its library code is the same as at `2b54adc`, on top of `main` at `d72909e`). 4 performance and 4 efficiency cores. Runs with more than 4 busy threads (the 8-producer rows) spill onto the efficiency cores. Each benchmark ran three times, alternating with runs of `d72909e`; the tables give the median of the three #68 runs. Rows whose runs differed by more than 10% show the range below the table.
 
 #### Core Throughput (`--bench throughput`)
 
 | Benchmark | Throughput |
 |-----------|-----------|
-| SPSC (heap) | 3.00 Gelem/s |
-| MPSC 2P (heap) | 2.94 Gelem/s |
-| MPSC 4P (heap) | 2.66 Gelem/s |
-| MPSC 8P (heap) | 1.87 Gelem/s |
-| Batch 256 | 1.62 Gelem/s |
-| Batch 1024 | 2.43 Gelem/s |
-| Batch 4096 | 2.86 Gelem/s |
-| Batch 16384 | 2.99 Gelem/s |
-| Zero-copy reserve/commit | 538 Melem/s |
-| Contention, 4P small ring | 76 Melem/s |
-| Contention, 8P small ring | 59 Melem/s |
+| SPSC (heap) | 2.99 Gelem/s |
+| MPSC 2P (heap) | 2.95 Gelem/s |
+| MPSC 4P (heap) | 2.65 Gelem/s |
+| MPSC 8P (heap) | 1.77 Gelem/s |
+| Batch 256 | 1.57 Gelem/s |
+| Batch 1024 | 2.38 Gelem/s |
+| Batch 4096 | 2.83 Gelem/s |
+| Batch 16384 | 2.97 Gelem/s |
+| Zero-copy reserve/commit | 547 Melem/s |
+| Contention, 4P small ring | 90 Melem/s |
+| Contention, 8P small ring | 62 Melem/s |
+
+Ranges: zero-copy 489–594 Melem/s, contention 4P 78–137 Melem/s. Most rows are within 3% of `d72909e`. Batch 256 and Batch 1024 are 4% and 2.5% lower; for Batch 256 none of the #68 runs (1.48–1.57) reached the slowest `d72909e` run (1.60).
 
 #### Stack vs Heap (`--features stack-ring --bench stack_vs_heap`)
 
-Measured at `93a8199`, after #54. That PR made the threads in this benchmark back off (spin, then yield) instead of spinning while they wait, so these figures replace the ones taken at `b1a26d8`.
+| Benchmark | Heap | Stack | Stack ÷ Heap | Stack at `d72909e` |
+|-----------|------|-------|--------------|--------------------|
+| Single-thread | 1.46 Gelem/s | 1.46 Gelem/s | 1.00× | 1.46 Gelem/s |
+| SPSC | 6.64 Gelem/s | **6.69 Gelem/s** | 1.01× | 5.40 Gelem/s |
+| MPSC 2P | 5.88 Gelem/s | 5.70 Gelem/s | 0.97× | 4.57 Gelem/s |
+| MPSC 4P | 7.29 Gelem/s | 7.07 Gelem/s | 0.97× | 5.70 Gelem/s |
+| MPSC 8P | **8.55 Gelem/s** | 7.70 Gelem/s | 0.90× | 7.24 Gelem/s |
 
-| Benchmark | Heap | Stack |
-|-----------|------|-------|
-| Single-thread | 1.47 Gelem/s | 1.47 Gelem/s |
-| SPSC | 6.72 Gelem/s | 5.79 Gelem/s |
-| MPSC 2P | 6.18 Gelem/s | 4.96 Gelem/s |
-| MPSC 4P | 7.31 Gelem/s | 5.78 Gelem/s |
-| MPSC 8P | 8.68 Gelem/s | 7.00 Gelem/s |
+Ranges: heap SPSC 6.06–7.19, stack 4P 5.76–7.24 Gelem/s.
 
-The heap and stack cases in this benchmark don't write the same way. The heap ones write with `Reservation::extend`, which the compiler can vectorize; the stack ones still write one slot at a time through a raw pointer. So the table compares write loops as much as ring layouts. On the same M1 at `a2affaf` (April 2026), before the heap cases switched to `extend`, the stack ring was 2.1× faster for SPSC (6.38 vs 2.98 Gelem/s).
+#68 sped up the stack cases: SPSC by 24% (5.40 → 6.69 Gelem/s), 2P by 25%, 4P by 24% and 8P by 6%, measured against `d72909e` in alternating runs. The heap rows changed by less than their run-to-run spread. On the M1 the stack ring now matches heap from SPSC to 4P, and trails at 8P, where 9 threads share 4 performance and 4 efficiency cores.
 
-This table predates #68, which vectorized the drain loops and aligned the stack ring's buffer. Only the SPSC row was rerun on the M1 after that: stack went from 6.18 to 6.75 Gelem/s (+9%) and heap from 6.86 to 6.79 (within noise). The M5 Pro table below covers every row after #68.
+The heap and stack cases in this benchmark don't write the same way. The heap ones write with `Reservation::extend`, which the compiler can vectorize; the stack ones still write one slot at a time through a raw pointer. So the table compares write loops as much as ring layouts. On the same M1 at `a2affaf` (April 2026), before the heap cases switched to `extend`, the stack ring was 2.1× faster for SPSC (6.38 vs 2.98 Gelem/s). The 8P rows gained the most from #54, which made this benchmark's threads back off (spin, then yield) instead of spinning: heap 5.80 → 8.68 and stack 4.52 → 7.00 Gelem/s at `93a8199`.
 
-The 8P rows gained the most from backing off (heap 5.80 → 8.68, stack 4.52 → 7.00 Gelem/s against `b1a26d8`). Eight producers and a consumer share 4 performance and 4 efficiency cores, and yielding lets them take turns instead of competing on spins. They are also steadier. In the two runs since #54, heap 8P measured 8.72 and 8.68 Gelem/s and stack 8P 7.19 and 7.00 (about 1% and 3% apart); before #54 the 8P rows varied by about ±10% between runs. The SPSC and MPSC 2P/4P rows, heap and stack, vary by up to ±5% between runs.
+#### Drain (`--features stack-ring --bench drain`)
+
+Single-thread `consume_batch` of a full 4096-slot ring of `u32`, summing the items; only the drain is timed. In the "wraps" rows every batch crosses the end of the buffer. `d72909e` ran the same bench file.
+
+| Ring | Batch | `d72909e` | #68 |
+|------|-------|-----------|-----|
+| Heap | aligned | 3.27 Gelem/s | 23.62 Gelem/s |
+| Heap | wraps | 3.25 Gelem/s | 22.80 Gelem/s |
+| Stack | aligned | 23.76 Gelem/s | 23.70 Gelem/s |
+| Stack | wraps | 2.27 Gelem/s | 22.98 Gelem/s |
+
+Every run agreed with its median to within 3%. As on the M5 Pro, before #68 only the stack ring's unwrapped batches vectorized; now every case runs at 23–24 Gelem/s, 7–10× faster than the scalar loops.
 
 #### Allocator (`--bench allocator`)
 
 | Benchmark | Heap | Aligned 128 |
 |-----------|------|-------------|
-| Single-thread | 1.46 Gelem/s | 1.46 Gelem/s |
+| Single-thread | 1.47 Gelem/s | 1.46 Gelem/s |
 | SPSC threaded | 2.96 Gelem/s | 2.96 Gelem/s |
-| MPSC 4P | 2.83 Gelem/s | 2.84 Gelem/s |
+| MPSC 4P | 2.78 Gelem/s | 2.72 Gelem/s |
+
+Every row varied by under 8% across runs and is within 4% of `d72909e`. The two allocators perform the same.
 
 #### End-to-End (`bench_final`, 500M msgs/producer, batch 32768, 64K-slot ring)
 
 | Config | Aggregate Throughput |
 |--------|---------------------|
-| 1P × 1C | 8.21 B msg/s |
-| 2P × 2C | 17.77 B msg/s |
-| 4P × 4C | 17.71 B msg/s |
-| 6P × 6C | 19.32 B msg/s |
-| 8P × 8C | 15.27 B msg/s |
+| 1P × 1C | 5.67 B msg/s |
+| 2P × 2C | 18.71 B msg/s |
+| 4P × 4C | 16.28 B msg/s |
+| 6P × 6C | **19.30 B msg/s** |
+| 8P × 8C | 15.41 B msg/s |
 
-Read these as an upper bound on producer write speed, not as a full message pipeline. Each consumer's callback ignores its `u32` items, so the compiler can skip reading them, and the 256 KB ring stays in cache. Scaling stops at 2P × 2C, where the 4 performance cores are all busy.
+Ranges: 1P × 1C 5.61–6.76, 2P × 2C 15.18–19.08, 4P × 4C 10.98–16.79, 6P × 6C 17.33–20.60, 8P × 8C 14.91–17.88 B msg/s. `bench_final` is noisy on the M1, and `d72909e` was just as noisy (1P × 1C 5.90–7.97, 4P × 4C 10.17–11.79, 6P × 6C 8.72–20.74), so the two can't be told apart. The 1P × 1C median is below the 8.21 measured at `b1a26d8` on both commits, so that drop isn't from #68. Read these as an upper bound on producer write speed, not as a full message pipeline. Each consumer's callback ignores its `u32` items, so the compiler can skip reading them, and the 256 KB ring stays in cache. Scaling stops at 2P × 2C, where the 4 performance cores are all busy.
 
 ### Apple M5 Pro (48 GB RAM) — December 2026
 
