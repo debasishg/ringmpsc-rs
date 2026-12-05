@@ -148,39 +148,41 @@ Ranges: 1 channel 3.40–4.43, 2 channels 8.64–11.76, 4 channels 10.73–13.00
 
 ### Apple M5 Pro (48 GB RAM) — December 2026
 
-Measured at `853aea6` (#60's benchmark-methodology PR on top of `cb9cf33`), the same library code as the M1 run above. That commit predates the review fix that holds producers at a start gate until the clock has started (see "Rerun after review" under the M1 heading), so a producer could start writing early. On the M1 that inflated four of the six `stack_vs_heap` MPSC rows by 13–22%; the MPSC rows below may carry the same bias until this machine is rerun. macOS reports 6 "Super" and 12 "Performance" cores, so even the 8-channel `bench_final` run (16 busy threads) has a core per thread. Each benchmark ran three times, and the tables give the median. Rows whose runs differed by more than 10% show the range below the table.
+Measured at `1744f89`, #60's benchmark-methodology PR with its review fixes, on top of `cb9cf33`: the same library code and benchmarks as the M1 run above. macOS reports 6 "Super" and 12 "Performance" cores, so even the 8-channel `bench_final` run (16 busy threads) has a core per thread. Each benchmark ran three times, and the tables give the median. Rows whose runs differed by more than 10% show the range below the table.
 
 The method is the one described under the M1 heading. The "Old method" columns are the previous README figures for this machine, measured at `2b54adc` (Batch rows at `a75d2b7`) with consumers that ignored their items (or passed each one to `black_box`) and with thread startup timed. The library also changed in between (`a75d2b7`, `13938c7`), so the column shows how far each figure moved, not what the method change alone did.
+
+**Rerun after review.** A first round on this machine, at `853aea6`, came before the start gate. Unlike on the M1, the gate made no visible difference here: no `stack_vs_heap` MPSC row fell by more than 4% (heap 2P 12.10 → 11.61 Gelem/s; the others rose or held). The rows that moved most did so in ways the gate can't explain. `bench_final` rose, by 27% at 4 channels (29.88 → 38.02 B msg/s) and 15% at 8 (51.84 → 59.47), and the gate can only lower a figure. The allocator SPSC rows fell 6–10%, while the SPSC rows in `stack_vs_heap` rose slightly. Read those as session-to-session variance.
 
 #### Core Throughput (`--bench throughput`)
 
 | Benchmark | Throughput | Old method |
 |-----------|-----------|------------|
-| SPSC (heap) | 13.63 Gelem/s | 4.15 Gelem/s |
-| MPSC 2P (heap) | 19.73 Gelem/s | 4.15 Gelem/s |
-| MPSC 4P (heap) | 20.39 Gelem/s | 4.11 Gelem/s |
-| MPSC 8P (heap) | **22.45 Gelem/s** | 4.09 Gelem/s |
-| Batch 256 | 3.11 Gelem/s | 1.97 Gelem/s |
-| Batch 1024 | 8.58 Gelem/s | 3.07 Gelem/s |
-| Batch 4096 | 13.27 Gelem/s | 3.86 Gelem/s |
-| Batch 16384 | 14.80 Gelem/s | 4.13 Gelem/s |
-| Zero-copy reserve/commit (64-byte items) | 1.65 Gelem/s | 1.58 Gelem/s |
-| Contention, 4P small ring | 358 Melem/s | 708 Melem/s |
-| Contention, 8P small ring | 956 Melem/s | 1.12 Gelem/s |
+| SPSC (heap) | 13.39 Gelem/s | 4.15 Gelem/s |
+| MPSC 2P (heap) | 19.72 Gelem/s | 4.15 Gelem/s |
+| MPSC 4P (heap) | 20.34 Gelem/s | 4.11 Gelem/s |
+| MPSC 8P (heap) | **22.37 Gelem/s** | 4.09 Gelem/s |
+| Batch 256 | 3.12 Gelem/s | 1.97 Gelem/s |
+| Batch 1024 | 8.88 Gelem/s | 3.07 Gelem/s |
+| Batch 4096 | 13.68 Gelem/s | 3.86 Gelem/s |
+| Batch 16384 | 14.79 Gelem/s | 4.13 Gelem/s |
+| Zero-copy reserve/commit (64-byte items) | 1.70 Gelem/s | 1.58 Gelem/s |
+| Contention, 4P small ring | 336 Melem/s | 708 Melem/s |
+| Contention, 8P small ring | 931 Melem/s | 1.12 Gelem/s |
 
-Ranges: Contention 4P 301–384 Melem/s. The SPSC, MPSC and larger Batch rows rose 3.3–5.5×. Unlike the M1, where MPSC peaks at 2P, throughput here keeps rising up to 8P, which still leaves a core per thread. Both contention rows fell, as 4P did on the M1. They push one item per reservation into a 4K-slot ring, so the consumer often finds the rings empty and the producers often find them full. Both sides now back off (spin, then yield) where the old code spun once. That is a possible cause; it wasn't measured separately.
+Every row varied by under 8% across runs. The SPSC, MPSC and larger Batch rows rose 3.2–5.5×. Unlike the M1, where MPSC peaks at 2P, throughput here keeps rising up to 8P, which still leaves a core per thread. Both contention rows fell, by about half at 4P. They push one item per reservation into a 4K-slot ring, so the consumer often finds the rings empty and the producers often find them full. Both sides now back off (spin, then yield) where the old code spun once. That is a possible cause; it wasn't measured separately.
 
 #### Stack vs Heap (`--features stack-ring --bench stack_vs_heap`)
 
 | Benchmark | Heap | Stack | Stack ÷ Heap | Old method (heap / stack) |
 |-----------|------|-------|--------------|---------------------------|
-| Single-thread | 2.99 Gelem/s | 2.78 Gelem/s | 0.93× | 1.95 / 1.84 Gelem/s |
-| SPSC | 8.61 Gelem/s | **9.28 Gelem/s** | 1.08× | 7.47 / 10.98 Gelem/s |
-| MPSC 2P | **12.10 Gelem/s** | 11.03 Gelem/s | 0.91× | 7.39 / 7.95 Gelem/s |
-| MPSC 4P | **19.23 Gelem/s** | 17.00 Gelem/s | 0.88× | 12.90 / 12.69 Gelem/s |
-| MPSC 8P | 18.64 Gelem/s | **19.60 Gelem/s** | 1.05× | 11.12 / 10.43 Gelem/s |
+| Single-thread | 2.99 Gelem/s | 2.77 Gelem/s | 0.93× | 1.95 / 1.84 Gelem/s |
+| SPSC | 8.73 Gelem/s | **9.46 Gelem/s** | 1.08× | 7.47 / 10.98 Gelem/s |
+| MPSC 2P | **11.61 Gelem/s** | 10.90 Gelem/s | 0.94× | 7.39 / 7.95 Gelem/s |
+| MPSC 4P | **20.91 Gelem/s** | 19.34 Gelem/s | 0.92× | 12.90 / 12.69 Gelem/s |
+| MPSC 8P | 19.54 Gelem/s | 19.52 Gelem/s | 1.00× | 11.12 / 10.43 Gelem/s |
 
-Ranges: heap 4P 18.16–20.41, stack 4P 16.83–19.58 Gelem/s. With the old method the stack ring led SPSC by 47%; measured this way it leads by 8%, the one row where stack went down (10.98 → 9.28) while heap went up. Heap now leads at 2P and 4P, though the 4P ranges overlap, and stack leads at 8P by 5%. This differs from the M1, where stack leads by 29–69% from SPSC to 4P and the two are level at 8P.
+Ranges: heap 4P 17.67–20.93, stack 4P 15.13–19.81, stack 8P 17.84–19.90 Gelem/s. With the old method the stack ring led SPSC by 47%; measured this way it leads by 8%, the one row where stack went down (10.98 → 9.46) while heap went up. Heap leads by 6% at 2P and 8% at 4P, though the 4P ranges overlap, and the two are level at 8P. On the M1 the stack ring leads by 29–69% from SPSC to 4P.
 
 #### Drain (`--features stack-ring --bench drain`)
 
@@ -188,22 +190,22 @@ Single-thread `consume_batch` of a full 4096-slot ring of `u32`, summing the ite
 
 | Ring | Batch | Throughput |
 |------|-------|-----------|
-| Heap | aligned | 32.71 Gelem/s |
-| Heap | wraps | 31.41 Gelem/s |
-| Stack | aligned | 32.95 Gelem/s |
-| Stack | wraps | 31.61 Gelem/s |
+| Heap | aligned | 32.57 Gelem/s |
+| Heap | wraps | 31.33 Gelem/s |
+| Stack | aligned | 32.64 Gelem/s |
+| Stack | wraps | 31.57 Gelem/s |
 
-Every run agreed with its median to within 1%, and with the #68 figures (32.06–34.01 Gelem/s) to within 5%.
+Every run agreed with its median to within 3%, and with the #68 figures (32.06–34.01 Gelem/s) to within 5%.
 
 #### Allocator (`--bench allocator`)
 
 | Benchmark | Heap | Aligned 128 | Old method (heap) |
 |-----------|------|-------------|-------------------|
 | Single-thread | 2.99 Gelem/s | 2.99 Gelem/s | 1.93 Gelem/s |
-| SPSC threaded | 8.89 Gelem/s | 9.76 Gelem/s | 4.13 Gelem/s |
-| MPSC 4P | 18.80 Gelem/s | 20.63 Gelem/s | 3.93 Gelem/s |
+| SPSC threaded | 8.31 Gelem/s | 8.77 Gelem/s | 4.13 Gelem/s |
+| MPSC 4P | 20.75 Gelem/s | 20.86 Gelem/s | 3.93 Gelem/s |
 
-Every row varied by under 8% across runs. Aligned 128 was about 10% ahead in both threaded rows. In SPSC every aligned run beat every heap run, and at 4P the ranges just touch (heap 18.56–19.76, aligned 19.71–20.95). Within each run the heap case always goes first; the order wasn't swapped to rule that out. With the old method the two were level.
+Ranges: heap 4P 18.58–20.80 Gelem/s. Aligned 128 is 6% ahead in SPSC, with overlapping ranges (heap 8.14–8.54, aligned 8.46–8.94), and level at 4P. In the first round it led both threaded rows by about 10%, so the gap isn't stable from session to session. Within each run the heap case always goes first.
 
 #### MPSC scaling (`scaling_benchmark`, 500M msgs/producer, drain batch 32768, 64K-slot rings)
 
@@ -211,13 +213,13 @@ N producers into one channel, one consumer.
 
 | Producers | Throughput |
 |-----------|-----------|
-| 1 | 15.71 B msg/s |
-| 2 | **20.94 B msg/s** |
-| 4 | 20.03 B msg/s |
-| 6 | 20.08 B msg/s |
-| 8 | 19.17 B msg/s |
+| 1 | 15.17 B msg/s |
+| 2 | **21.21 B msg/s** |
+| 4 | 20.97 B msg/s |
+| 6 | 20.59 B msg/s |
+| 8 | 20.20 B msg/s |
 
-Every row varied by under 9% across runs. From 2 producers on, throughput stays at 19–21 B msg/s, about what one consumer can drain. One producer reaches 75% of what two do, where on the M1 it reaches under a third, so the consumer-polling effect from #60 is much smaller on this machine.
+Every row varied by under 7% across runs. From 2 producers on, throughput stays at 20–21 B msg/s, about what one consumer can drain. One producer reaches 72% of what two do, where on the M1 it reaches under a third, so the consumer-polling effect from #60 is much smaller on this machine.
 
 #### N independent SPSC channels (`bench_final`, 500M msgs/producer, batch 32768, 64K-slot ring)
 
@@ -225,13 +227,13 @@ Each producer has its own one-producer channel and its own consumer thread; the 
 
 | Channels | Aggregate Throughput | Old method |
 |----------|---------------------|------------|
-| 1 | 13.58 B msg/s | 17.07 B msg/s |
-| 2 | 28.45 B msg/s | 34.74 B msg/s |
-| 4 | 29.88 B msg/s | 62.21 B msg/s |
-| 6 | 47.50 B msg/s | 68.08 B msg/s |
-| 8 | **51.84 B msg/s** | 67.71 B msg/s |
+| 1 | 14.64 B msg/s | 17.07 B msg/s |
+| 2 | 28.09 B msg/s | 34.74 B msg/s |
+| 4 | 38.02 B msg/s | 62.21 B msg/s |
+| 6 | 50.83 B msg/s | 68.08 B msg/s |
+| 8 | **59.47 B msg/s** | 67.71 B msg/s |
 
-Ranges: 4 channels 26.07–38.46, 6 channels 38.70–50.98, 8 channels 49.67–61.64 B msg/s. As on the M1, this is the noisiest benchmark. The 4-channel row is the least stable: one run reached 38.46, while the other two landed near the 2-channel figure. With the old method the consumers never read the ring, so it measured producer write speed; now they read every item, and every row fell. The 1-channel row, which used to land near either 11 or 17 B msg/s, now stays within 13.37–14.10.
+Ranges: 1 channel 12.94–15.55 B msg/s; the other rows varied by under 10%. With the old method the consumers never read the ring, so it measured producer write speed; now they read every item, and every row fell. Throughput still grows with every channel added, about 2× from 1 to 2 channels and 1.2–1.4× per step after that.
 
 ## Quick Start
 
