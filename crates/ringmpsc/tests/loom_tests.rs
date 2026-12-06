@@ -12,8 +12,9 @@
 //! cell per slot. Loom panics with a causality violation when the producer
 //! and the consumer touch a slot without a happens-before edge between
 //! them, which is what a missing Release or Acquire on `tail` or `head`
-//! produces (#61). `scripts/loom-mutation-check.sh` weakens those orderings
-//! one at a time and checks that a test here fails.
+//! produces (#61). Other tests assert what `len()`, `is_empty()` and the
+//! `closed` flags promise. `scripts/loom-mutation-check.sh` weakens each of
+//! those orderings one at a time and checks that a test here fails.
 
 #![cfg(feature = "loom")]
 
@@ -309,6 +310,117 @@ fn loom_len_snapshot_from_observer() {
     });
 }
 
+/// `is_empty()` from a third thread never pairs a stale `tail` with a newer
+/// `head`. One item is in the ring before the threads start, so the
+/// observer reads `tail >= 1`. The producer commits a second item (`tail`
+/// 1 → 2), and the consumer takes one item only after it has seen both
+/// (`head` 0 → 1). Every `(head, tail)` pair the observer may legally see
+/// is non-empty; only a `head` load without Acquire can pair `head = 1`
+/// with the stale `tail = 1`.
+#[test]
+fn loom_is_empty_from_observer() {
+    model_bounded(2, || {
+        let channel = Channel::<u64>::new(one_producer(1));
+        let producer = channel.register().expect("one producer");
+        assert!(producer.push(0), "an empty ring takes the item");
+
+        let sender = thread::spawn(move || {
+            assert!(producer.push(1), "the ring has a free slot");
+        });
+
+        let receiver = {
+            let channel = channel.clone();
+            thread::spawn(move || {
+                let mut consumer = channel.consumer().expect("one consumer");
+                let ring = channel.get_ring(0).expect("ring 0");
+                // Bounded wait for the second item keeps loom's search finite.
+                for _ in 0..4 {
+                    if ring.len() == 2 {
+                        assert_eq!(consumer.consume_all_up_to(1, |_| {}), 1);
+                        return;
+                    }
+                    thread::yield_now();
+                }
+            })
+        };
+
+        let observer = {
+            let channel = channel.clone();
+            thread::spawn(move || {
+                let ring = channel.get_ring(0).expect("ring 0");
+                assert!(!ring.is_empty(), "is_empty() with an item in the ring");
+            })
+        };
+
+        observer.join().expect("observer: is_empty() was wrong");
+        sender.join().expect("producer thread");
+        receiver.join().expect("consumer thread");
+    });
+}
+
+/// A producer that closes its own ring after its last push: a consumer that
+/// sees the ring closed then drains every item (`Ring::close` is Release,
+/// `Ring::is_closed` Acquire).
+#[test]
+fn loom_drain_after_the_producer_closes() {
+    model_bounded(2, || {
+        let channel = Channel::<u64>::new(one_producer(1));
+        let producer = channel.register().expect("one producer");
+
+        let sender = thread::spawn(move || {
+            assert!(producer.push(0), "an empty ring takes the item");
+            assert!(producer.push(1), "the ring has a free slot");
+            producer.close();
+        });
+
+        let receiver = {
+            let channel = channel.clone();
+            thread::spawn(move || {
+                let mut consumer = channel.consumer().expect("one consumer");
+                let closed = channel.get_ring(0).expect("ring 0").is_closed();
+                let mut received = Vec::new();
+                consumer.consume_all_owned(|item| received.push(item));
+                if closed {
+                    assert_eq!(received, [0, 1], "the ring was closed but the drain missed items");
+                }
+            })
+        };
+
+        sender.join().expect("producer thread");
+        receiver.join().expect("consumer: drain after close was short");
+    });
+}
+
+/// A thread that sees the channel closed also sees every ring closed
+/// (INV-CH-04: `Channel::close` sets its flag with Release after closing
+/// the rings, and `Channel::is_closed` loads it with Acquire).
+#[test]
+fn loom_channel_closed_after_its_rings() {
+    model_bounded(2, || {
+        let channel = Channel::<u64>::new(one_producer(1));
+        let producer = channel.register().expect("one producer");
+
+        let closer = {
+            let channel = channel.clone();
+            thread::spawn(move || channel.close())
+        };
+
+        let observer = {
+            let channel = channel.clone();
+            thread::spawn(move || {
+                if channel.is_closed() {
+                    let ring = channel.get_ring(0).expect("ring 0");
+                    assert!(ring.is_closed(), "the channel is closed but its ring isn't");
+                }
+            })
+        };
+
+        closer.join().expect("closer thread");
+        observer.join().expect("observer: channel closed before its ring");
+        drop(producer);
+    });
+}
+
 // =============================================================================
 // Commit, then the wake flag (INV-CH-06), as `ringmpsc-stream` does it
 // =============================================================================
@@ -451,6 +563,100 @@ fn loom_stack_peek_advance_across_the_wrap() {
             ring.advance(len);
             len
         }
+    });
+}
+
+/// As `loom_is_empty_from_observer`, on the stack ring. The model's main
+/// thread is the producer, since a `StackProducer` borrows the channel.
+#[cfg(feature = "stack-ring")]
+#[test]
+fn loom_stack_is_empty_from_observer() {
+    model_bounded(2, || {
+        let channel = Arc::new(StackChannel2::new());
+        let producer = channel.register().expect("one producer");
+        assert!(producer.push(0), "an empty ring takes the item");
+
+        let receiver = {
+            let channel = Arc::clone(&channel);
+            thread::spawn(move || {
+                let mut consumer = channel.consumer().expect("one consumer");
+                let ring = channel.get_ring(0).expect("ring 0");
+                for _ in 0..4 {
+                    if ring.len() == 2 {
+                        assert_eq!(consumer.consume_all_up_to(1, |_| {}), 1);
+                        return;
+                    }
+                    thread::yield_now();
+                }
+            })
+        };
+
+        let observer = {
+            let channel = Arc::clone(&channel);
+            thread::spawn(move || {
+                assert!(!channel.get_ring(0).expect("ring 0").is_empty(), "is_empty() with an item in the ring");
+            })
+        };
+
+        assert!(producer.push(1), "the ring has a free slot");
+        observer.join().expect("observer: is_empty() was wrong");
+        receiver.join().expect("consumer thread");
+    });
+}
+
+/// As `loom_drain_after_the_producer_closes`, on the stack ring.
+#[cfg(feature = "stack-ring")]
+#[test]
+fn loom_stack_drain_after_the_producer_closes() {
+    model_bounded(2, || {
+        let channel = Arc::new(StackChannel2::new());
+        let producer = channel.register().expect("one producer");
+
+        let receiver = {
+            let channel = Arc::clone(&channel);
+            thread::spawn(move || {
+                let mut consumer = channel.consumer().expect("one consumer");
+                let closed = channel.get_ring(0).expect("ring 0").is_closed();
+                let mut received = Vec::new();
+                consumer.consume_all(|&item| received.push(item));
+                if closed {
+                    assert_eq!(received, [0, 1], "the ring was closed but the drain missed items");
+                }
+            })
+        };
+
+        assert!(producer.push(0), "an empty ring takes the item");
+        assert!(producer.push(1), "the ring has a free slot");
+        producer.close();
+        receiver.join().expect("consumer: drain after close was short");
+    });
+}
+
+/// As `loom_channel_closed_after_its_rings`, on `StackChannel`.
+#[cfg(feature = "stack-ring")]
+#[test]
+fn loom_stack_channel_closed_after_its_rings() {
+    model_bounded(2, || {
+        let channel = Arc::new(StackChannel2::new());
+        let _producer = channel.register().expect("one producer");
+
+        let closer = {
+            let channel = Arc::clone(&channel);
+            thread::spawn(move || channel.close())
+        };
+
+        let observer = {
+            let channel = Arc::clone(&channel);
+            thread::spawn(move || {
+                if channel.is_closed() {
+                    let ring = channel.get_ring(0).expect("ring 0");
+                    assert!(ring.is_closed(), "the channel is closed but its ring isn't");
+                }
+            })
+        };
+
+        closer.join().expect("closer thread");
+        observer.join().expect("observer: channel closed before its ring");
     });
 }
 

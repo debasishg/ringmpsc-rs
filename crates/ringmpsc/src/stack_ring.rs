@@ -381,6 +381,11 @@ impl<T, const N: usize> StackRing<T, N> {
     }
 
     /// Returns true if the ring is closed.
+    ///
+    /// Acquire, pairing with `close()`'s Release: a thread that sees `true`
+    /// also sees everything the closing thread did before `close()`. So once
+    /// a producer has closed its own ring after its last commit, a consumer
+    /// that sees it closed drains every item.
     #[inline]
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)

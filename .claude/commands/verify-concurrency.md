@@ -10,7 +10,7 @@ Under the `loom` feature, `Ring`, `StackRing` and `Channel` run on loom's atomic
 ```
 crates/ringmpsc/scripts/loom-mutation-check.sh
 ```
-Weakens each Release/Acquire on `tail` and `head` in `ring.rs` and `stack_ring.rs` to Relaxed, one at a time (19 in all, each in a named function), on a temporary copy of the workspace. Fails unless the loom test named for each mutation fails with a causality violation or its own assertion. Not covered: `is_empty`'s Acquire and the `closed` flag. About a minute.
+Weakens each Release/Acquire on `tail` and `head` in `ring.rs` and `stack_ring.rs`, and on the rings' and channels' `closed` flags, to Relaxed, one at a time (29 in all, each in a named function), on a temporary copy of the workspace. Fails unless the loom test named for each mutation fails with a causality violation or its own assertion. About a minute.
 
 **Step 2 — Miri (undefined behaviour detection)**
 ```

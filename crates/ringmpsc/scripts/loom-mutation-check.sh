@@ -1,21 +1,22 @@
 #!/usr/bin/env bash
 # Checks that the loom tests catch a weakened ordering in the real rings (#61).
 #
-# Each mutation below weakens one Release or Acquire on `tail` or `head`, in
-# one named function, to Relaxed, then runs the loom test that should catch
+# Each mutation below weakens one Release or Acquire on `tail` or `head`, or
+# on a ring's or a channel's `closed` flag, in one named function, to Relaxed, then runs the loom test that should catch
 # it. A mutation counts as caught only if loom reports a causality violation
-# or the test's own assertion fails; a test that fails any other way (loom's
-# branch limit, a build error) is an ERROR. The script exits non-zero if any
+# or the test panics in `tests/loom_tests.rs` (its own assertion); a test
+# that fails any other way (loom's branch limit, a build error) is an ERROR. The script exits non-zero if any
 # mutation is missed, errors, or no longer matches the source.
 #
 #   crates/ringmpsc/scripts/loom-mutation-check.sh
 #
 # It mutates a copy of the workspace in a temporary directory, never the
 # working tree, so edits made while it runs are safe. Builds go to
-# target/loom-mutation, so later runs are incremental. Takes a few minutes.
+# target/loom-mutation, so later runs are incremental. Takes about a minute.
 #
-# Not covered: `is_empty`'s Acquire load of `head`, and the `closed` flag's
-# Release/Acquire. No loom test checks them.
+# Each tail/head Release/Acquire in `ring.rs` and `stack_ring.rs` is here
+# (`is_empty`'s included), and each `closed` store and `is_closed` load in
+# the rings and the channels: 29 mutations.
 set -euo pipefail
 
 crate_dir="$(cd "$(dirname "$0")/.." && pwd)"
@@ -49,6 +50,16 @@ mutations=(
   "stack_ring.rs|consume_up_to|let tail = self.tail.load(Ordering::Acquire);|loom_stack_consume_all_up_to_across_the_wrap"
   "stack_ring.rs|peek|cached_tail = self.tail.load(Ordering::Acquire);|loom_stack_peek_advance_across_the_wrap"
   "stack_ring.rs|advance|self.head.store(new_head, Ordering::Release);|loom_stack_peek_advance_across_the_wrap"
+  "ring.rs|is_empty|let head = self.head.load(Ordering::Acquire);|loom_is_empty_from_observer"
+  "stack_ring.rs|is_empty|let head = self.head.load(Ordering::Acquire);|loom_stack_is_empty_from_observer"
+  "ring.rs|close|self.closed.store(true, Ordering::Release);|loom_drain_after_the_producer_closes"
+  "ring.rs|is_closed|self.closed.load(Ordering::Acquire)|loom_drain_after_the_producer_closes"
+  "stack_ring.rs|close|self.closed.store(true, Ordering::Release);|loom_stack_drain_after_the_producer_closes"
+  "stack_ring.rs|is_closed|self.closed.load(Ordering::Acquire)|loom_stack_drain_after_the_producer_closes"
+  "channel.rs|close|self.inner.closed.store(true, Ordering::Release);|loom_channel_closed_after_its_rings"
+  "channel.rs|is_closed|self.inner.closed.load(Ordering::Acquire)|loom_channel_closed_after_its_rings"
+  "stack_channel.rs|close|self.closed.store(true, Ordering::Release);|loom_stack_channel_closed_after_its_rings"
+  "stack_channel.rs|is_closed|self.closed.load(Ordering::Acquire)|loom_stack_channel_closed_after_its_rings"
 )
 
 # Weakens the first occurrence of $FROM after `fn $FN` and before the next
@@ -89,8 +100,13 @@ for m in "${mutations[@]}"; do
         echo "MISSED  $what: $test still passes"
         failed=1
     elif grep -q "test result: FAILED" <<<"$out" &&
-        grep -qE "Causality violation|assertion .*failed|len\(\) = [0-9]+ > capacity" <<<"$out"; then
-        echo "caught  $what ($test): $(grep -m1 -oE "Causality violation[^.]*|assertion .*failed.*|len\(\) = [0-9]+ > capacity [0-9]+" <<<"$out")"
+        grep -qE "Causality violation|panicked at [^ ]*tests/loom_tests\.rs" <<<"$out"; then
+        if grep -q "Causality violation" <<<"$out"; then
+            why="$(grep -m1 -oE "Causality violation[^.]*" <<<"$out")"
+        else
+            why="$(grep -m1 -A1 -E "panicked at [^ ]*tests/loom_tests\.rs" <<<"$out" | tail -1)"
+        fi
+        echo "caught  $what ($test): $why"
     else
         echo "ERROR   $what: $test neither passed nor caught it:"
         grep -m3 -E "panicked|error|Model exceeded" <<<"$out" | sed 's/^/        /'
