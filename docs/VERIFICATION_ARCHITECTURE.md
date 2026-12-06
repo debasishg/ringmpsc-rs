@@ -17,7 +17,7 @@ flowchart TB
 
     subgraph BRIDGE["2 · Bridge: does the code follow the design?"]
         direction LR
-        MBT["<b>quint-connect</b> · quint_mbt.rs<br/>replays spec traces on Ring"]
+        MBT["<b>quint-connect</b> · quint_mbt.rs<br/>replays spec traces on a<br/>one-producer Channel's Ring"]
         PT["<b>proptest</b> · property_tests.rs<br/>spec invariants, random inputs"]
         VA["<b>Verus</b> · arith.rs<br/>same bodies as ring.rs<br/>proven for every input"]
         LN["<b>Lean 4</b> · ringlean<br/>window.rs via Charon + Aeneas<br/>proven for every input"]
@@ -63,7 +63,7 @@ Solid arrows mean the tool checks that artifact directly. Dashed arrows mean the
 | **Verus** arithmetic | Are masking, `len`, `space` and `contiguous` right for every input? | `arith.rs` (same bodies as `ring.rs`) | a copy of the code, unbounded | proof |
 | **Lean 4** (`crates/ringmpsc/lean/`) | Is the index and window arithmetic that `Ring` and `StackRing` hand to their `unsafe` code right, and panic-free, for every input? | `window.rs`, translated to Lean by Charon + Aeneas (no hand-written model) | the production arithmetic, unbounded; protocol premises (INV-SEQ-01/03/04, INV-MEM-02) assumed | proof |
 | **Verus** exec rings | Is a ring with the production design memory-safe and a correct FIFO for every input, and for every interleaving of a producer and a consumer thread? | `verus/.../ring.rs` (single-threaded), `spsc.rs` (two threads, SeqCst atomics, batches) and `channel.rs` (MPSC: registration and the consumer claim), on `slots.rs` | verified rings and channel, not the production ones | proof |
-| **quint-connect** | Does the real `Ring` do what the spec says, step by step? | spec traces replayed on `Ring<T>` | the real code | evidence |
+| **quint-connect** | Does the real `Ring` do what the spec says, step by step? | spec traces replayed on a one-producer `Channel<u64>`, i.e. one real `Ring` | the real code | evidence |
 | **proptest** | Do the spec's invariants hold on random operation sequences? | `Ring<T>`, `StackRing` | the real code | evidence |
 | **borrow checker** | Can two producers, or two consumers, reach one ring at once? | the public API's signatures | the real code, all programs | proof, of exclusivity only |
 | **compile_fail doctests** | Does each exclusivity rule stay enforced? | programs that must not compile | the real API | regression guard |

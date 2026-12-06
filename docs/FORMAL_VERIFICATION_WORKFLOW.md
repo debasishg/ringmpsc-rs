@@ -63,11 +63,12 @@ HappensBefore == head <= tail
 
 | Action | Description | Models |
 |--------|-------------|--------|
-| `ProducerReserveFast` | Check cached_head for space | `reserve()` fast path |
-| `ProducerRefreshCache` | Reload head (Acquire) | `reserve()` slow path |
-| `ProducerWrite` | Commit item (Release) | `commit_internal()` |
-| `ConsumerRefreshCache` | Reload tail (Acquire) | `consume_batch()` slow path |
-| `ConsumerAdvance` | Consume item (Release) | `advance()` |
+| `producerReserve(n, partial)` | Reserve a window: by `cached_head`, or reload head (Acquire) when that shows too little; may be partial or stop at the buffer's end | `reserve()`, `reserve_up_to()` |
+| `producerWrite` | Write the next slot of the reservation | `Reservation::push` |
+| `producerCommit` | Publish what was written (Release) | `Reservation::commit` → `commit_internal()` |
+| `close` | Refuse new reservations | `Ring::close` |
+| `consumerRecv(k)` | Read by `cached_tail`, reloading tail (Acquire) only when it shows nothing; publish head (Release) | `recv()` (`readable()` + `advance()`) |
+| `consumerDrain(max)` | Load tail (Acquire), consume up to `max`, publish head | `consume_up_to()`, `consume_batch()` |
 
 ### Running TLC Model Checker
 
@@ -180,9 +181,9 @@ every step.
 ### Architecture
 
 ```
-RingSPSC.qnt ──▶ quint run --mbt ──▶ ITF traces ──▶ quint-connect Driver ──▶ Ring<T>
- (spec)           (simulation)        (states +      (action dispatch +       (real impl)
-                                      actions)       state comparison)
+RingSPSC.qnt ──▶ quint run --mbt ──▶ ITF traces ──▶ quint-connect Driver ──▶ Channel<u64>
+ (spec)           (simulation)        (states +      (action dispatch +       (one producer,
+                                      actions)       state comparison)         one real Ring)
 ```
 
 ### State Struct (deserialized from ITF traces)
@@ -190,9 +191,8 @@ RingSPSC.qnt ──▶ quint run --mbt ──▶ ITF traces ──▶ quint-conn
 The `RingSPSCState` struct is automatically deserialized from Quint's ITF trace output.
 After each step, `quint-connect` compares the driver's state with the expected trace state:
 
-> **Simplified for clarity.** The actual struct includes additional allocator-tracking fields
-> (`buffer_capacity`, `initialized`, `buffer_aligned`, `allocator_zst`). See
-> [quint_mbt.rs](../crates/ringmpsc/tests/quint_mbt.rs) for the full implementation.
+> **Simplified.** The actual struct also has `reserved`, `written`, `initialized`, `closed` and
+> `close_bound`. See [quint_mbt.rs](../crates/ringmpsc/tests/quint_mbt.rs) for the full implementation.
 
 ```rust
 #[derive(Eq, PartialEq, Deserialize, Debug)]
@@ -209,8 +209,8 @@ struct RingSPSCState {
 impl State<RingSPSCDriver> for RingSPSCState {
     fn from_driver(driver: &RingSPSCDriver) -> Result<Self> {
         Ok(RingSPSCState {
-            head: driver.consumed as i64,
-            tail: driver.produced as i64,
+            head: driver.head as i64,
+            tail: driver.tail as i64,
             cached_head: driver.cached_head as i64,
             cached_tail: driver.cached_tail as i64,
             items_produced: driver.items_produced as i64,
@@ -219,10 +219,11 @@ impl State<RingSPSCDriver> for RingSPSCState {
 }
 ```
 
-### Driver (connects Ring\<T\> to Quint actions)
+### Driver (connects the real ring to Quint actions)
 
-> **Simplified.** The actual driver also tracks allocator state (`initialized_slots`,
-> `buffer_capacity`, etc.) alongside the core protocol fields shown here.
+> **Simplified.** The driver runs a one-producer `Channel<u64>`, so the producer's reservation
+> stays open across steps while the consumer acts. Nondeterministic choices in the spec
+> (`n`, `partial`, `k`, `max`) arrive as action parameters.
 
 ```rust
 impl Driver for RingSPSCDriver {
@@ -232,24 +233,26 @@ impl Driver for RingSPSCDriver {
         switch!(step {
             init => { *self = Self::default(); },
 
-            producerWrite => {
-                // Quint: tl' = tl + 1, items_produced' = items_produced + 1
-                let mut reserved = self.ring.reserve(1)
-                    .expect("Quint guard ensures capacity available");
-                assert!(reserved.push(self.produced).is_ok());
-                reserved.commit();
-                self.produced += 1;
-                self.items_produced += 1;
+            producerReserve(n: i64, partial: bool) => {
+                // The real reservation's length must equal the spec's `reserved`.
+                self.reserved = self.real_reserve(n as u64, partial);
             },
 
-            consumerAdvance => {
-                // Quint: hd' = hd + 1
-                let consumed = self.ring.consume_up_to(1, |_| {});
-                assert_eq!(consumed, 1, "Quint guard ensures items exist");
-                self.consumed += 1;
+            producerCommit => {
+                let r = self.producer.reservation.take().expect("a reservation is open");
+                assert_eq!(r.commit() as u64, self.written, "commit publishes what was written");
+                self.tail += self.written;
+                self.reserved = 0;
+                self.written = 0;
             },
 
-            // ... other actions ...
+            consumerDrain(max: i64) => {
+                let got = self.consumer.consume_all_up_to(max as usize, |_| {}) as u64;
+                assert_eq!(got, (self.tail - self.head).min(max as u64));
+                self.head += got;
+            },
+
+            // ... producerWrite, close, consumerRecv ...
         })
     }
 }
@@ -266,7 +269,16 @@ provide diverse coverage:
 fn simulation() { /* uses runtime_seed() for reproducibility */ }
 
 // Broader exploration with fixed seeds
-#[quint_run(spec = "tla/RingSPSC.qnt", main = "RingSPSC", seed = "1729", max_samples = 20)]
+// `stepLateClose` closes only after half the items are written, so traces
+// spend longer on an open ring.
+#[quint_run(
+    spec = "tla/RingSPSC.qnt",
+    main = "RingSPSC",
+    step = "stepLateClose",
+    seed = "1729",
+    max_samples = 20,
+    max_steps = 40
+)]
 fn simulation_deep() -> impl Driver {
     RingSPSCDriver::default()
 }

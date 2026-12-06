@@ -173,14 +173,34 @@ module RingSPSC {
     /// most what it had reserved before the close.
     val closedNoNewReservations: bool = closed implies tl + reserved <= close_bound
 
-    /// Some step that changes the state is enabled, or the run is over.
-    val noDeadlock: bool = or {
-        reserved > 0,                                              // write or commit
-        hd < tl,                                                   // consume
-        not(closed) and items_produced < MAX_ITEMS
-            and (freeSpace(tl, hd) > 0 or cached_head < hd),       // reserve or refresh
-        hd == tl and reserved == 0
-            and (closed or items_produced == MAX_ITEMS),           // done
+    /// The run can go on: while the producer still owes items or the ring
+    /// still holds some, a step other than `close` changes the state.
+    /// Each case asks what that action would actually do, through the same
+    /// functions the actions use, so a reserve or a read that wrongly gives
+    /// nothing leaves a state where this fails. (`close` is left out: it is
+    /// possible on every open ring, so counting it would make this always
+    /// true.)
+    val noDeadlock: bool = {
+        val producerOwes = not(closed) and items_produced < MAX_ITEMS
+        val done = hd == tl and reserved == 0 and not(producerOwes)
+        // `producerReserveN` changes something for some request.
+        val reserveMoves = reserved == 0 and producerOwes and
+            1.to(CAPACITY + 1).exists(n => Bool.exists(partial =>
+                (partial or n <= CAPACITY) and
+                reserveOutcome(tl, cached_head, hd, n, partial) != (cached_head, 0)))
+        // `consumerRecvN` reads something or refreshes the cache.
+        val recvMoves = {
+            val ct = if (cached_tail <= hd) tl else cached_tail
+            ct != cached_tail or readWindowLen(hd, ct) > 0
+        }
+        or {
+            done,
+            written < reserved and items_produced < MAX_ITEMS,  // producerWrite
+            reserved > 0,                                        // producerCommit
+            reserveMoves,
+            recvMoves,
+            hd < tl,                                             // consumerDrain
+        }
     }
 
     val safetyInvariant: bool = and {

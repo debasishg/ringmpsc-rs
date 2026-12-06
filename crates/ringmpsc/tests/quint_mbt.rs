@@ -1,14 +1,14 @@
 //! Quint Model-Based Testing Driver
 //!
-//! Connects the Quint formal specification (RingSPSC.qnt) to the actual Rust
-//! Ring<T> implementation using `quint-connect` for **automated trace generation**
+//! Connects the Quint formal specification (RingSPSC.qnt) to the real ring,
+//! through a one-producer `Channel<u64>`, using `quint-connect` for **automated trace generation**
 //! and conformance checking.
 //!
 //! # How It Works
 //!
 //! 1. `quint-connect` invokes the Quint CLI to simulate / run the RingSPSC.qnt spec
 //! 2. Generated traces (sequences of named actions + state snapshots in ITF format)
-//!    are replayed against the real `Ring<T>` implementation
+//!    are replayed against a real one-producer `Channel<u64>` (one `Ring`)
 //! 3. After each step the framework compares the driver's state with the spec's
 //!    expected state, catching any divergence automatically
 //!
@@ -25,7 +25,7 @@
 //! # Running
 //!
 //! ```bash
-//! # Run all quint-connected tests (spec-defined + random simulation)
+//! # Run the three random-simulation tests
 //! cargo test -p ringmpsc-rs --test quint_mbt --features quint-mbt --release
 //!
 //! # With verbose trace output (shows actions & state at each step)
@@ -47,13 +47,13 @@
 //!
 //! ```text
 //! ┌─────────────────┐     ┌─────────────────┐     ┌─────────────────┐
-//! │  RingSPSC.qnt   │────▶│  quint-connect  │────▶│    Ring<T>      │
-//! │  (Quint spec)   │     │  (trace driver) │     │  (Rust impl)    │
+//! │  RingSPSC.qnt   │────▶│  quint-connect  │────▶│ Channel<u64>    │
+//! │  (Quint spec)   │     │  (trace driver) │     │  (one Ring)     │
 //! └─────────────────┘     └─────────────────┘     └─────────────────┘
 //!         │                       │                       │
 //!         ▼                       ▼                       ▼
 //!    Simulation traces      Execute actions         Verify state
-//!    from spec model        on real Ring            matches spec
+//!    from spec model        on the real ring        matches spec
 //! ```
 //!
 //! # State Mapping
@@ -78,10 +78,9 @@
 //! allows. A one-ring `Consumer::recv` is `Ring::recv` (`readable` +
 //! `advance`), and `consume_all_up_to` is `consume_up_to`.
 //!
-//! `reserve_up_to` (the partial reservation) is crate-internal. For a partial
-//! step the driver calls `reserve(n)` and, if that fails, `reserve(free)` for
-//! the space the failed call's slow path saw, which is the window
-//! `reserve_up_to` would return.
+//! `reserve_up_to` (the partial reservation) is crate-internal; the
+//! `quint-mbt` feature exposes it on `Producer` (hidden from the docs) so a
+//! partial step runs the real partial path of `reserve_impl`.
 
 #![cfg(feature = "quint-mbt")]
 
@@ -187,15 +186,20 @@ impl ProducerSide {
         }
     }
 
-    /// `Producer::reserve(n)`; the reservation is kept in `self`.
-    fn reserve(&mut self, n: usize) -> Option<&mut Reservation<'static, u64>> {
+    /// `Producer::reserve(n)`, or `reserve_up_to(n)` when `partial`; the
+    /// reservation is kept in `self`.
+    fn reserve(&mut self, n: usize, partial: bool) -> Option<&mut Reservation<'static, u64>> {
         assert!(self.reservation.is_none(), "one reservation at a time");
         // Safety: (INV-SW-01) `producer` came from `Box::into_raw` and is
         // freed only in `Drop`, after `reservation`, so the borrow outlives
         // every use. No reservation is open (asserted above), and the driver
         // touches the producer only here, so this is the only reference.
         let producer: &'static mut Producer<u64> = unsafe { &mut *self.producer };
-        self.reservation = producer.reserve(n);
+        self.reservation = if partial {
+            producer.reserve_up_to(n)
+        } else {
+            producer.reserve(n)
+        };
         self.reservation.as_mut()
     }
 
@@ -267,32 +271,12 @@ fn read_window_len(h: u64, t: u64) -> u64 {
 }
 
 impl RingSPSCDriver {
-    /// Items in the real ring.
-    fn real_len(&self) -> u64 {
-        self.channel.get_ring(0).expect("ring 0").len() as u64
-    }
-
-    /// `reserve(n)`, or for a partial step what `reserve_up_to(n)` returns;
-    /// the reservation stays open. Returns its length, 0 for `None`.
+    /// `reserve(n)`, or `reserve_up_to(n)` for a partial step; the
+    /// reservation stays open. Returns its length, 0 for `None`.
     fn real_reserve(&mut self, n: u64, partial: bool) -> u64 {
-        let want = if partial { n.min(CAPACITY) } else { n };
-        if let Some(r) = self.producer.reserve(want as usize) {
-            return r.len() as u64;
-        }
-        if !partial || self.closed {
-            return 0;
-        }
-        // The failed reserve took the slow path and loaded head, so the free
-        // space it saw is the real free space now.
-        let free = CAPACITY - self.real_len();
-        if free == 0 {
-            return 0;
-        }
-        let r = self
-            .producer
-            .reserve(free as usize)
-            .expect("reserve(free) succeeds right after the slow path saw that much free");
-        r.len() as u64
+        self.producer
+            .reserve(n as usize, partial)
+            .map_or(0, |r| r.len() as u64)
     }
 
     /// The ring's `close()` (what `Producer::close` calls).

@@ -424,9 +424,9 @@ impl<T, A: BufferAllocator> Ring<T, A> {
     /// Fast path uses cached head to avoid cross-core reads.
     /// Slow path refreshes the cache only when needed.
     ///
-    /// # TLA+ Actions
-    /// - Fast path: `ProducerReserveFast` (check `cached_head`)
-    /// - Slow path: `ProducerRefreshCache` (Acquire load on head)
+    /// # Quint action: `producerReserve(n, partial)` (`tla/RingSPSC.qnt`)
+    /// - Fast path: space by `cached_head`
+    /// - Slow path: reload `head` (Acquire) into `cached_head`
     ///
     /// Takes `&mut self`: a second `reserve` cannot borrow-check while the
     /// first `Reservation` is alive. That is load-bearing, not stylistic. The
@@ -591,8 +591,8 @@ impl<T, A: BufferAllocator> Ring<T, A> {
 
     /// Internal: Commit n slots after writing. Called by Reservation.
     ///
-    /// # TLA+ Action: `ProducerWrite`
-    /// Pre:  `(tail - head) < Capacity`
+    /// # Quint action: `producerCommit` (`tla/RingSPSC.qnt`)
+    /// Pre:  a reservation is open, `n` slots of it written
     /// Post: `tail' = tail + n`, data published via Release store
     pub(crate) fn commit_internal(&self, n: usize, count_batch: bool) {
         let tail = self.tail.load(Ordering::Relaxed);
@@ -697,8 +697,8 @@ impl<T, A: BufferAllocator> Ring<T, A> {
     /// profile. Moving head past tail would make the next consume read
     /// unwritten slots.
     ///
-    /// # TLA+ Action: `ConsumerAdvance`
-    /// Pre:  `head < tail` (items available)
+    /// # Quint action: the `advance` half of `consumerRecv(k)` (`tla/RingSPSC.qnt`)
+    /// Pre:  `head + n <= tail` (items available)
     /// Post: `head' = head + n`, consumption published via Release store
     #[inline]
     pub fn advance(&mut self, n: usize) {
@@ -764,9 +764,9 @@ impl<T, A: BufferAllocator> Ring<T, A> {
     /// This is the key optimization: amortizes atomic operations by processing
     /// the entire batch before updating the head pointer once.
     ///
-    /// # TLA+ Actions
-    /// - Cache refresh: `ConsumerRefreshCache` (Acquire load on tail)
-    /// - Batch advance: `ConsumerAdvance` (Release store on head)
+    /// # Quint action: `consumerDrain(max)` (`tla/RingSPSC.qnt`)
+    /// - Load `tail` (Acquire) directly, leaving `cached_tail` alone
+    /// - Publish `head` past the drained items (Release)
     ///
     /// # When to Use
     ///

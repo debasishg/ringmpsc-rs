@@ -369,7 +369,7 @@ Not covered here: `u64` wrap (see below), several producers, the registry, and t
 | INV-RES-01 | `reservationContiguous`, `writtenWithinReservation` | One contiguous run; writes stay inside it |
 | INV-INIT-01 | `initializedRange` | Live slots are exactly `[hd, tl + written)` |
 | INV-CH-04 (ring) | `closedNoNewReservations` | After `close`, at most what was reserved before it is published |
-| — | `noDeadlock` | Some state-changing step is enabled, or the run is over |
+| — | `noDeadlock` | While items are owed or unconsumed, a step other than `close` changes the state; each action's effect is computed with the model's own functions |
 | Liveness | `eventuallyConsumed`, `producerProgress` | A finished producer's items are all consumed; a producer waiting on a stale `cached_head` gets space (each under the fairness it states) |
 
 All invariants are conjuncts of `safetyInvariant`.
