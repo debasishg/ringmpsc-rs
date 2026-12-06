@@ -239,15 +239,16 @@ fn bench_push(c: &mut Criterion) {
         let channel = Channel::<u32>::new(Config::new(12, 1, false));
         let producer = channel.register().expect("register producer");
         let mut consumer = channel.consumer().expect("no other consumer exists");
-        let mut sum = Checksum::default();
+        let expected = expected_checksum(u64::from(ROUND), 1);
         b.iter(|| {
             for v in 0..ROUND {
                 assert!(producer.push(std::hint::black_box(v)), "ring full or closed");
             }
+            let mut sum = Checksum::default();
             let drained = consumer.consume_all(|v| sum.add(*v));
             assert_eq!(drained, ROUND as usize, "items lost");
+            assert_eq!(sum, expected, "items lost or repeated");
         });
-        std::hint::black_box(sum);
     });
 
     group.finish();

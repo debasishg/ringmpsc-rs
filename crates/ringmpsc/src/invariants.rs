@@ -93,12 +93,17 @@ macro_rules! debug_assert_cached_head_lags {
 /// Used in: `Ring` and `StackRing`, wherever the owner reads its copy
 macro_rules! debug_assert_shadow_matches {
     ($name:expr, $shadow:expr, $atomic:expr) => {
-        debug_assert!(
-            $shadow == $atomic,
-            "INV-SEQ-05 violated: the shadow {} {} differs from the atomic",
-            $name,
-            $shadow
-        )
+        #[cfg(debug_assertions)]
+        {
+            let atomic = $atomic;
+            assert!(
+                $shadow == atomic,
+                "INV-SEQ-05 violated: the shadow {} is {} but the atomic is {}",
+                $name,
+                $shadow,
+                atomic
+            );
+        }
     };
 }
 

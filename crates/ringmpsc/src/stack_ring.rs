@@ -506,7 +506,9 @@ impl<T, const N: usize> StackRing<T, N> {
         // A partial reservation never needs more than the whole buffer.
         let n = if n > N { N } else { n };
 
-        // Safety: the caller is the producer (this function's contract).
+        // Safety: the caller is the producer (this function's
+        // contract, INV-SW-01): it alone reads and writes its copy of
+        // tail (INV-SEQ-05).
         let tail = unsafe { self.producer_tail() };
 
         // Fast path: check cached head
@@ -581,7 +583,9 @@ impl<T, const N: usize> StackRing<T, N> {
     /// ```
     #[inline]
     pub unsafe fn commit(&self, n: usize) {
-        // Safety: the caller is the producer (this function's contract).
+        // Safety: the caller is the producer (this function's
+        // contract, INV-SW-01): it alone reads and writes its copy of
+        // tail (INV-SEQ-05).
         let tail = unsafe { self.producer_tail() };
         let new_tail = tail.wrapping_add(n as u64);
         let head = self.head.load(Ordering::Relaxed);
@@ -624,7 +628,9 @@ impl<T, const N: usize> StackRing<T, N> {
     /// - Call `advance(n)` after processing `n` items
     #[inline]
     pub unsafe fn peek(&self) -> Option<(*const T, usize)> {
-        // Safety: the caller is the consumer (this function's contract).
+        // Safety: the caller is the consumer (this function's
+        // contract, INV-SW-02): it alone reads and writes its copy of
+        // head (INV-SEQ-05).
         let head = unsafe { self.consumer_head() };
 
         // Fast path: check cached tail
@@ -683,7 +689,9 @@ impl<T, const N: usize> StackRing<T, N> {
     /// ```
     #[inline]
     pub unsafe fn advance(&self, n: usize) {
-        // Safety: the caller is the consumer (this function's contract).
+        // Safety: the caller is the consumer (this function's
+        // contract, INV-SW-02): it alone reads and writes its copy of
+        // head (INV-SEQ-05).
         let head = unsafe { self.consumer_head() };
         let tail = self.tail.load(Ordering::Relaxed);
 
@@ -730,7 +738,9 @@ impl<T, const N: usize> StackRing<T, N> {
     where
         F: FnMut(&T),
     {
-        // Safety: the caller is the consumer (this function's contract).
+        // Safety: the caller is the consumer (this function's
+        // contract, INV-SW-02): it alone reads and writes its copy of
+        // head (INV-SEQ-05).
         let head = unsafe { self.consumer_head() };
         let tail = self.tail.load(Ordering::Acquire);
 
@@ -759,7 +769,9 @@ impl<T, const N: usize> StackRing<T, N> {
     where
         F: FnMut(T),
     {
-        // Safety: the caller is the consumer (this function's contract).
+        // Safety: the caller is the consumer (this function's
+        // contract, INV-SW-02): it alone reads and writes its copy of
+        // head (INV-SEQ-05).
         let head = unsafe { self.consumer_head() };
         let tail = self.tail.load(Ordering::Acquire);
 
@@ -787,7 +799,9 @@ impl<T, const N: usize> StackRing<T, N> {
     where
         F: FnMut(&T),
     {
-        // Safety: the caller is the consumer (this function's contract).
+        // Safety: the caller is the consumer (this function's
+        // contract, INV-SW-02): it alone reads and writes its copy of
+        // head (INV-SEQ-05).
         let head = unsafe { self.consumer_head() };
         let tail = self.tail.load(Ordering::Acquire);
 
@@ -945,6 +959,16 @@ mod tests {
                 "the consumer's cached_tail does not share the buffer's first line"
             );
             assert!(offset_of!(StackRing<T, N>, closed) < offset_of!(StackRing<T, N>, head));
+            assert_eq!(
+                block(offset_of!(StackRing<T, N>, tail_shadow)),
+                block(offset_of!(StackRing<T, N>, cached_head)),
+                "the producer's copy of tail shares the producer's block (INV-SEQ-05)"
+            );
+            assert_eq!(
+                block(offset_of!(StackRing<T, N>, head_shadow)),
+                block(offset_of!(StackRing<T, N>, cached_tail)),
+                "the consumer's copy of head shares the consumer's block (INV-SEQ-05)"
+            );
 
             let ring = Box::new(StackRing::<T, N>::new());
             // Safety: `0 < N`, so slot 0 is in the buffer (INV-MEM-02); the

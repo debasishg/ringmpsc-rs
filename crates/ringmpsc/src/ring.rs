@@ -195,17 +195,6 @@ pub(crate) fn occupancy_snapshot(head: &AtomicU64, tail: &AtomicU64) -> usize {
 //
 // =============================================================================
 
-/// SPSC ring buffer - the core building block.
-///
-/// A single-producer single-consumer ring buffer with lock-free operations.
-/// Optimized with:
-/// - 128-byte alignment to prevent false sharing
-/// - Cached sequence numbers to minimize cross-core traffic
-/// - Batch operations to amortize atomic overhead
-///
-/// The allocator parameter `A` controls how the backing buffer is allocated.
-/// The default [`HeapAllocator`] is a zero-sized type that produces identical
-/// code to the non-generic version.
 /// What only the producer reads or writes, on one line (INV-SW-01).
 pub(crate) struct ProducerLocal {
     /// The producer's view of `head`; lags it (INV-SEQ-04).
@@ -242,6 +231,17 @@ impl ConsumerLocal {
     }
 }
 
+/// SPSC ring buffer - the core building block.
+///
+/// A single-producer single-consumer ring buffer with lock-free operations.
+/// Optimized with:
+/// - 128-byte alignment to prevent false sharing
+/// - Cached sequence numbers to minimize cross-core traffic
+/// - Batch operations to amortize atomic overhead
+///
+/// The allocator parameter `A` controls how the backing buffer is allocated.
+/// The default [`HeapAllocator`] is a zero-sized type that produces identical
+/// code to the non-generic version.
 #[repr(C)]
 pub struct Ring<T, A: BufferAllocator = HeapAllocator> {
     // === PRODUCER HOT === (128-byte aligned)
@@ -593,7 +593,9 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         // A partial reservation never needs more than the whole buffer.
         let n = if n > self.capacity() { self.capacity() } else { n };
 
-        // SAFETY: the caller is the producer (this function's contract).
+        // SAFETY: the caller is the producer (this function's
+        // contract, INV-SW-01): it alone reads and writes its copy of
+        // tail (INV-SEQ-05).
         let tail = unsafe { self.producer_tail() };
 
         // Fast path: check cached head
@@ -690,9 +692,16 @@ impl<T, A: BufferAllocator> Ring<T, A> {
     /// # Quint action: `producerCommit` (`tla/RingSPSC.qnt`)
     /// Pre:  a reservation is open, `n` slots of it written
     /// Post: `tail' = tail + n`, data published via Release store
-    pub(crate) fn commit_internal(&self, n: usize, count_batch: bool) {
-        // SAFETY: only a `Reservation` calls this, and only the producer
-        // holds one (INV-SW-01).
+    ///
+    /// # Safety
+    ///
+    /// Only the ring's producer may call this, with no other producer call
+    /// on the ring running (INV-SW-01): it reads and writes the producer's
+    /// copy of `tail` without synchronization (INV-SEQ-05). A `Reservation`
+    /// discharges this, since only the producer can hold one.
+    pub(crate) unsafe fn commit_internal(&self, n: usize, count_batch: bool) {
+        // SAFETY: the caller is the producer (this function's contract,
+        // INV-SW-01): it alone reads and writes its copy of tail (INV-SEQ-05).
         let tail = unsafe { self.producer_tail() };
         let new_tail = tail.wrapping_add(n as u64);
         let head = self.head.load(Ordering::Relaxed);
@@ -749,7 +758,9 @@ impl<T, A: BufferAllocator> Ring<T, A> {
     /// Callers holding a unique handle - `&mut Ring`, or `&mut Consumer`,
     /// which is the only route to consume a channel's rings - discharge this.
     unsafe fn readable_shared(&self) -> Option<&[T]> {
-        // SAFETY: the caller is the consumer (this function's contract).
+        // SAFETY: the caller is the consumer (this function's
+        // contract, INV-SW-02): it alone reads and writes its copy of
+        // head (INV-SEQ-05).
         let head = unsafe { self.consumer_head() };
 
         // Fast path: check cached tail
@@ -820,7 +831,9 @@ impl<T, A: BufferAllocator> Ring<T, A> {
     /// which is the only route to consume a channel's rings - discharge this.
     #[inline]
     unsafe fn advance_shared(&self, n: usize) {
-        // SAFETY: the caller is the consumer (this function's contract).
+        // SAFETY: the caller is the consumer (this function's
+        // contract, INV-SW-02): it alone reads and writes its copy of
+        // head (INV-SEQ-05).
         let head = unsafe { self.consumer_head() };
         let tail = self.tail.load(Ordering::Relaxed);
 
@@ -913,7 +926,9 @@ impl<T, A: BufferAllocator> Ring<T, A> {
     where
         F: FnMut(&T),
     {
-        // SAFETY: the caller is the consumer (this function's contract).
+        // SAFETY: the caller is the consumer (this function's
+        // contract, INV-SW-02): it alone reads and writes its copy of
+        // head (INV-SEQ-05).
         let head = unsafe { self.consumer_head() };
         let tail = self.tail.load(Ordering::Acquire);
 
@@ -1049,7 +1064,9 @@ impl<T, A: BufferAllocator> Ring<T, A> {
     where
         F: FnMut(T),
     {
-        // SAFETY: the caller is the consumer (this function's contract).
+        // SAFETY: the caller is the consumer (this function's
+        // contract, INV-SW-02): it alone reads and writes its copy of
+        // head (INV-SEQ-05).
         let head = unsafe { self.consumer_head() };
         let tail = self.tail.load(Ordering::Acquire);
 
@@ -1094,7 +1111,9 @@ impl<T, A: BufferAllocator> Ring<T, A> {
             return 0;
         }
 
-        // SAFETY: the caller is the consumer (this function's contract).
+        // SAFETY: the caller is the consumer (this function's
+        // contract, INV-SW-02): it alone reads and writes its copy of
+        // head (INV-SEQ-05).
         let head = unsafe { self.consumer_head() };
         let tail = self.tail.load(Ordering::Acquire);
 
@@ -1144,7 +1163,9 @@ impl<T, A: BufferAllocator> Ring<T, A> {
             return 0;
         }
 
-        // SAFETY: the caller is the consumer (this function's contract).
+        // SAFETY: the caller is the consumer (this function's
+        // contract, INV-SW-02): it alone reads and writes its copy of
+        // head (INV-SEQ-05).
         let head = unsafe { self.consumer_head() };
         let tail = self.tail.load(Ordering::Acquire);
 
