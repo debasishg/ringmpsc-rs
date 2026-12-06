@@ -234,7 +234,7 @@ cargo test -p ringmpsc-rs --release
 cargo build -p ringmpsc-rs --features numa
 
 # Loom tests still pass (no atomics changed)
-cargo test -p ringmpsc-rs --features loom --test loom_tests --release
+cargo test -p ringmpsc-rs --features loom,stack-ring --test loom_tests --release
 ```
 
 On a Linux NUMA machine: verify `/proc/self/numa_maps` shows correct node binding. Verify `NumaBuffer` drop doesn't leak via valgrind/ASan.

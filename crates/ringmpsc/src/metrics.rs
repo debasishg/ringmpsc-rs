@@ -86,7 +86,7 @@ impl<W: CounterWord> Default for CounterImpl<W> {
     }
 }
 
-type Counter = CounterImpl<AtomicU64>;
+type Counter = CounterImpl<crate::sync::AtomicU64>;
 
 /// Counters written by the producer only (INV-SW-01).
 #[derive(Default)]

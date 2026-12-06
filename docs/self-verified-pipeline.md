@@ -619,7 +619,7 @@ cargo test -p ringmpsc-rs --test property_tests \
 # ═══════════════════════════════════════════════════════════════
 
 # Loom: exhaustive thread interleaving
-cargo test -p ringmpsc-rs --features loom \
+cargo test -p ringmpsc-rs --features loom,stack-ring \
     --test loom_tests --release
 
 # Miri: undefined behavior detection  
@@ -684,7 +684,7 @@ This table provides complete traceability from the English spec through every ge
 | **StackRing** | `crates/ringmpsc/src/stack_ring.rs` | `debug_assert_bounded_count!(count, cap)` | Every commit/advance call |
 | **Proptest** | `crates/ringmpsc/tests/property_tests.rs` | `prop_assert!(ring.len() <= capacity)` | `cargo test --release` |
 | **MBT** | `crates/ringmpsc/tests/quint_mbt.rs` | `State::from_driver()` vs ITF trace state | `cargo test --features quint-mbt` (via `quint-connect`) |
-| **Loom** | `crates/ringmpsc/tests/loom_tests.rs` | Structural (interleaving exploration) | `cargo test --features loom` |
+| **Loom** | `crates/ringmpsc/tests/loom_tests.rs` | Structural (interleaving exploration) | `cargo test -p ringmpsc-rs --features loom,stack-ring --test loom_tests --release` |
 
 ---
 

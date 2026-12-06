@@ -4,11 +4,11 @@ use crate::invariants::{
     debug_assert_initialized_read, debug_assert_monotonic, debug_assert_no_wrap,
     debug_assert_slot_in_bounds,
 };
+use crate::sync::{AtomicBool, AtomicU64, SlotTracker, UnsafeCell};
 use crate::{Backoff, Config, Metrics, Reservation};
-use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 /// Publishes the consumer's `head` when a consume loop ends, normally or by
 /// unwinding (INV-DROP-03).
@@ -115,7 +115,7 @@ pub(crate) fn occupancy_snapshot(head: &AtomicU64, tail: &AtomicU64) -> usize {
         }
         // The consumer advanced between the loads. Not backpressure: the
         // retry just re-reads, and each one means the consumer made progress.
-        std::hint::spin_loop();
+        crate::sync::spin_loop();
     }
 }
 
@@ -242,7 +242,11 @@ pub struct Ring<T, A: BufferAllocator = HeapAllocator> {
     /// buffer handle has a fixed address and is never moved again, so `base`
     /// stays valid for the ring's whole life. Costs one allocation at
     /// construction and is never touched on a hot path.
-    buffer: Box<UnsafeCell<A::Buffer<T>>>,
+    buffer: Box<std::cell::UnsafeCell<A::Buffer<T>>>,
+
+    /// Lets loom see the buffer accesses; zero-sized without the `loom`
+    /// feature (`sync.rs`).
+    slots: SlotTracker,
 }
 
 // Safety: Ring is Send + Sync as long as T is Send.
@@ -270,7 +274,7 @@ impl<T, A: BufferAllocator> Ring<T, A> {
     /// deallocation on drop.
     pub fn new_in(config: Config, alloc: A) -> Self {
         let capacity = config.capacity();
-        let buffer = Box::new(UnsafeCell::new(alloc.allocate::<T>(capacity)));
+        let buffer = Box::new(std::cell::UnsafeCell::new(alloc.allocate::<T>(capacity)));
 
         // The one and only wide `&mut` over the buffer, taken while the ring is
         // still exclusively ours, so it races with nothing. `buffer` is already
@@ -289,6 +293,7 @@ impl<T, A: BufferAllocator> Ring<T, A> {
             metrics: Metrics::new(),
             config,
             buffer,
+            slots: SlotTracker::new(capacity),
         }
     }
 
@@ -378,6 +383,11 @@ impl<T, A: BufferAllocator> Ring<T, A> {
     }
 
     /// Returns true if the ring is closed.
+    ///
+    /// Acquire, pairing with `close()`'s Release: a thread that sees `true`
+    /// also sees everything the closing thread did before `close()`. So once
+    /// a producer has closed its own ring after its last commit, a consumer
+    /// that sees it closed drains every item.
     #[inline]
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
@@ -493,7 +503,7 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         // Fast path: check cached head
         // SAFETY: cached_head is only written by the producer (this code path)
         // (INV-SW-01). No other thread writes to it, so this unsynchronized read is safe.
-        let cached_head = unsafe { *self.cached_head.get() };
+        let cached_head = self.cached_head.with(|p| unsafe { *p });
         // INV-SEQ-04: the premise that makes a stale cached_head safe to use
         // [lean: free_space_stale_conservative].
         crate::invariants::debug_assert_cached_head_bound!(tail, cached_head, self.capacity());
@@ -508,7 +518,7 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         let head = self.head.load(Ordering::Acquire);
         // SAFETY: cached_head is only written by the producer (this code path)
         // (INV-SW-01). The Acquire load above synchronizes with the consumer's Release store.
-        unsafe { *self.cached_head.get() = head; }
+        self.cached_head.with_mut(|p| unsafe { *p = head });
 
         let space = crate::window::free_space(tail, head, self.capacity());
         let take = if space >= n {
@@ -557,6 +567,7 @@ impl<T, A: BufferAllocator> Ring<T, A> {
     /// Internal: Create a reservation for writing.
     fn make_reservation(&self, tail: u64, n: usize) -> Reservation<'_, T, A> {
         let (idx, contiguous) = crate::window::write_window(tail, n, self.capacity());
+        self.slots.touch(idx, contiguous);
 
         // SAFETY: Buffer access is safe because:
         // 1. [idx, idx+contiguous) is within the buffer and disjoint from the
@@ -641,7 +652,7 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         // Fast path: check cached tail
         // SAFETY: cached_tail is only written by the consumer (this code path)
         // (INV-SW-02). No other thread writes to it, so this unsynchronized read is safe.
-        let mut cached_tail = unsafe { *self.cached_tail.get() };
+        let mut cached_tail = self.cached_tail.with(|p| unsafe { *p });
 
         // `cached_tail` can trail `head`: `consume_batch*`, `consume_up_to*`
         // and `advance` all move `head` without refreshing it. So compare,
@@ -652,11 +663,12 @@ impl<T, A: BufferAllocator> Ring<T, A> {
             cached_tail = self.tail.load(Ordering::Acquire);
             // SAFETY: cached_tail is only written by the consumer (this code path)
             // (INV-SW-02). The Acquire load above synchronizes with the producer's Release store.
-            unsafe { *self.cached_tail.get() = cached_tail; }
+            self.cached_tail.with_mut(|p| unsafe { *p = cached_tail });
         }
         // `read_window` returns None when `cached_tail <= head`. Otherwise
         // head < cached_tail <= tail, and the window lies in [head, cached_tail).
         let (idx, contiguous) = crate::window::read_window(head, cached_tail, self.capacity())?;
+        self.slots.touch(idx, contiguous);
 
         // SAFETY: Buffer access is safe because:
         // 1. [idx, idx+contiguous) is within the buffer and within
@@ -845,6 +857,7 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         // `consumed.pos()` to `end` or to the end of the buffer, whichever
         // comes first, and `None` once `consumed.pos() == end`.
         while let Some((idx, len)) = crate::window::read_window(consumed.pos(), end, cap) {
+            self.slots.touch(idx, len);
             // SAFETY: `idx + len <= cap` [lean: read_window_spec], so the run
             // `idx..idx + len` lies in the buffer (INV-MEM-02).
             let run = unsafe { self.slot(idx) };

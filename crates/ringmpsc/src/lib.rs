@@ -55,6 +55,7 @@ mod registry;
 mod wake;
 mod reservation;
 mod ring;
+mod sync;
 mod window;
 
 #[cfg(feature = "stack-ring")]

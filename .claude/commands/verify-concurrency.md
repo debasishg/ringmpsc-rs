@@ -1,10 +1,16 @@
-Run concurrency verification for the `ringmpsc-rs` crate. This covers two complementary tools, in three steps:
+Run concurrency verification for the `ringmpsc-rs` crate. This covers two complementary tools, in four steps:
 
 **Step 1 — Loom (exhaustive state-space exploration)**
 ```
-cargo test -p ringmpsc-rs --features loom --test loom_tests --release
+cargo test -p ringmpsc-rs --features loom,stack-ring --test loom_tests --release
 ```
-Loom replaces std atomics with a model that explores every valid thread interleaving. This is slow by design — do not interrupt it. If it finds a violation it will print the minimal failing schedule.
+Under the `loom` feature, `Ring`, `StackRing` and `Channel` run on loom's atomics (`src/sync.rs`), and loom explores their thread interleavings up to the tests' preemption bound. It takes about half a minute; do not interrupt it. If it finds a violation it prints the failing schedule. `stack-ring` adds the `StackChannel` tests.
+
+**Step 1b — Loom mutation check**
+```
+crates/ringmpsc/scripts/loom-mutation-check.sh
+```
+Weakens each Release/Acquire on `tail` and `head` in `ring.rs` and `stack_ring.rs`, and on the rings' and channels' `closed` flags, to Relaxed, one at a time (29 in all, each in a named function), on a temporary copy of the workspace. Fails unless the loom test named for each mutation fails with a causality violation or its own assertion. About a minute.
 
 **Step 2 — Miri (undefined behaviour detection)**
 ```
@@ -20,6 +26,6 @@ MIRIFLAGS="-Zmiri-preemption-rate=0.1" \
 ```
 Runs a `StackRing` and a `StackChannel` producer concurrently with their consumer (a few seconds under Miri). The preemption rate makes Miri switch threads often enough for the two to overlap.
 
-Run all three steps even if one fails, and report each step's exit status separately. If any fails, show its full error output and identify which invariant (`INV-*`) the failure relates to if determinable.
+Run all four steps even if one fails, and report each step's exit status separately. If any fails, show its full error output and identify which invariant (`INV-*`) the failure relates to if determinable.
 
 Note: loom runs with `--release` — debug builds break lock-free algorithms by changing code layout and disabling optimisations the safety proofs rely on. Miri takes no `--release`: it interprets MIR rather than running compiled code.

@@ -187,7 +187,7 @@ cargo test -p ringmpsc-rs --features stack-ring --release
 cargo test -p ringmpsc-rs --release --test property_tests
 
 # Concurrency verification (loom — exhaustive state exploration)
-cargo test -p ringmpsc-rs --features loom --test loom_tests --release
+cargo test -p ringmpsc-rs --features loom,stack-ring --test loom_tests --release
 
 # Undefined behavior detection (miri)
 cargo +nightly miri test -p ringmpsc-rs --features stack-ring --test miri_tests

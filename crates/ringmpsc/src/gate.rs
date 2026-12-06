@@ -158,17 +158,17 @@ impl<W: AtomicWord> Drop for SectionImpl<'_, W> {
 /// assert!(gates.begin(producer.id()).is_none());
 /// assert!(gates.is_quiet()); // no section open: safe to drain for the last time
 /// ```
-pub struct SendGates(GatesImpl<std::sync::atomic::AtomicUsize>);
+pub struct SendGates(GatesImpl<crate::sync::AtomicUsize>);
 
 /// An open section from [`SendGates::begin`].
-pub struct SendSection<'a>(SectionImpl<'a, std::sync::atomic::AtomicUsize>);
+pub struct SendSection<'a>(SectionImpl<'a, crate::sync::AtomicUsize>);
 
 impl SendGates {
     /// Gates for producer ids `0..producers`, all open.
     #[must_use]
     pub fn new(producers: usize) -> Self {
         Self(GatesImpl::from_words(
-            (0..producers).map(|_| std::sync::atomic::AtomicUsize::new(0)),
+            (0..producers).map(|_| crate::sync::AtomicUsize::new(0)),
         ))
     }
 

@@ -1,5 +1,3 @@
-use std::hint;
-use std::thread;
 
 /// Adaptive backoff strategy (Crossbeam-style).
 ///
@@ -28,7 +26,7 @@ impl Backoff {
         // performs zero spins. See INV-BACKOFF-01 below.
         let spins: usize = 1 << self.step.min(Self::SPIN_LIMIT);
         for _ in 0..spins {
-            hint::spin_loop();
+            crate::sync::spin_loop();
         }
         if self.step <= Self::SPIN_LIMIT {
             self.step += 1;
@@ -41,7 +39,7 @@ impl Backoff {
         if self.step <= Self::SPIN_LIMIT {
             self.spin();
         } else {
-            thread::yield_now();
+            crate::sync::yield_now();
             if self.step <= Self::YIELD_LIMIT {
                 self.step += 1;
             }

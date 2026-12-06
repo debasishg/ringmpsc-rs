@@ -123,7 +123,7 @@ impl Default for WakeConsumerImpl {
 /// The producers' side of the wake flag: tells them whether the consumer may
 /// be parked, so they wake it only then (INV-CH-06). Shared by all
 /// producers; only [`WakeConsumer`] writes it. See the [module docs](self).
-pub struct WakeFlag(WakeFlagImpl<std::sync::atomic::AtomicUsize>);
+pub struct WakeFlag(WakeFlagImpl<crate::sync::AtomicUsize>);
 
 impl WakeFlag {
     /// Producer, after each commit: `true` if it must wake the consumer.
@@ -191,7 +191,7 @@ impl std::fmt::Debug for WakeConsumer {
 #[must_use]
 pub fn wake_flag() -> (Arc<WakeFlag>, WakeConsumer) {
     let flag = Arc::new(WakeFlag(WakeFlagImpl::from_word(
-        std::sync::atomic::AtomicUsize::new(0),
+        crate::sync::AtomicUsize::new(0),
     )));
     let consumer = WakeConsumer {
         flag: Arc::clone(&flag),

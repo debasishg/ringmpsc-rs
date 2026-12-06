@@ -85,7 +85,8 @@ cargo test -p ringwal --release
 cargo test -p span_collector --release
 
 # Concurrency verification (ringmpsc only)
-cargo test -p ringmpsc-rs --features loom --test loom_tests --release
+cargo test -p ringmpsc-rs --features loom,stack-ring --test loom_tests --release
+crates/ringmpsc/scripts/loom-mutation-check.sh
 cargo +nightly miri test -p ringmpsc-rs --features stack-ring --test miri_tests
 
 # Benchmarks
