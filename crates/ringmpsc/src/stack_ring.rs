@@ -51,7 +51,7 @@
 use crate::invariants::{
     assert_head_not_past_tail, debug_assert_bounded_count, debug_assert_drained,
     debug_assert_initialized_read, debug_assert_monotonic, debug_assert_no_wrap,
-    debug_assert_slot_in_bounds,
+    debug_assert_shadow_matches, debug_assert_slot_in_bounds,
 };
 
 use crate::ring::ConsumedHead;
@@ -120,6 +120,7 @@ impl<T> std::ops::DerefMut for CacheAligned<T> {
 /// ├────────────────────────────────────────────────────────────────────┤
 /// │ Bytes 128..256: producer side                                      │
 /// │   cached_head: u64         ← Producer-local cache                  │
+/// │   tail_shadow: u64         ← Producer's copy of tail (INV-SEQ-05)  │
 /// │   closed: AtomicBool       ← Producer reads on every reserve       │
 /// ├────────────────────────────────────────────────────────────────────┤
 /// │ Bytes 256..384: consumer hot                                       │
@@ -127,6 +128,7 @@ impl<T> std::ops::DerefMut for CacheAligned<T> {
 /// ├────────────────────────────────────────────────────────────────────┤
 /// │ Bytes 384..512: consumer side                                      │
 /// │   cached_tail: u64         ← Consumer-local cache                  │
+/// │   head_shadow: u64         ← Consumer's copy of head (INV-SEQ-05)  │
 /// ├────────────────────────────────────────────────────────────────────┤
 /// │ Bytes 512..: data buffer (inline, no pointer indirection)          │
 /// │   [UnsafeCell<MaybeUninit<T>>; N]                                  │
@@ -183,22 +185,28 @@ impl<T> std::ops::DerefMut for CacheAligned<T> {
 /// changes nothing (rule 2).
 #[repr(C)]
 pub struct StackRing<T, const N: usize> {
-    // === PRODUCER === `tail` fills bytes 0..128; `cached_head` and `closed`
-    // share bytes 128..256.
+    // === PRODUCER === `tail` fills bytes 0..128; `cached_head`,
+    // `tail_shadow` and `closed` share bytes 128..256.
     /// Tail sequence number (written by producer, read by consumer)
     tail: CacheAligned<AtomicU64>,
     /// Producer's cached view of head (avoids cross-core reads)
     cached_head: crate::sync::UnsafeCell<u64>,
+    /// The producer's copy of `tail`, which it reads instead of the atomic
+    /// (INV-SEQ-05). Only the producer reads or writes it (INV-SW-01).
+    tail_shadow: crate::sync::UnsafeCell<u64>,
     /// Whether the ring is closed. Read by the producer on every `reserve`,
     /// so it shares the producer's block, not the consumer's (#48).
     closed: AtomicBool,
 
-    // === CONSUMER === `head` fills bytes 256..384; `cached_tail` is in
-    // bytes 384..512.
+    // === CONSUMER === `head` fills bytes 256..384; `cached_tail` and
+    // `head_shadow` are in bytes 384..512.
     /// Head sequence number (written by consumer, read by producer)
     head: CacheAligned<AtomicU64>,
     /// Consumer's cached view of tail (avoids cross-core reads)
     cached_tail: crate::sync::UnsafeCell<u64>,
+    /// The consumer's copy of `head`, which it reads instead of the atomic
+    /// (INV-SEQ-05). Only the consumer reads or writes it (INV-SW-02).
+    head_shadow: crate::sync::UnsafeCell<u64>,
 
     // === DATA BUFFER === from byte 512 (inline, no heap allocation)
     /// The ring buffer storage, embedded directly in the struct.
@@ -260,9 +268,11 @@ impl<T, const N: usize> StackRing<T, N> {
         Self {
             tail: CacheAligned::new(AtomicU64::new(0)),
             cached_head: crate::sync::UnsafeCell::new(0),
+            tail_shadow: crate::sync::UnsafeCell::new(0),
             closed: AtomicBool::new(false),
             head: CacheAligned::new(AtomicU64::new(0)),
             cached_tail: crate::sync::UnsafeCell::new(0),
+            head_shadow: crate::sync::UnsafeCell::new(0),
             // SAFETY: an array of `MaybeUninit<T>` needs no initialization, and
             // no slot is read before the producer writes and publishes it
             // (INV-INIT-01). The standard way to const-initialize such an array.
@@ -281,9 +291,11 @@ impl<T, const N: usize> StackRing<T, N> {
         Self {
             tail: CacheAligned::new(AtomicU64::new(0)),
             cached_head: crate::sync::UnsafeCell::new(0),
+            tail_shadow: crate::sync::UnsafeCell::new(0),
             closed: AtomicBool::new(false),
             head: CacheAligned::new(AtomicU64::new(0)),
             cached_tail: crate::sync::UnsafeCell::new(0),
+            head_shadow: crate::sync::UnsafeCell::new(0),
             // SAFETY: an array of `MaybeUninit<T>` needs no initialization, and
             // no slot is read before the producer writes and publishes it
             // (INV-INIT-01). The standard way to const-initialize such an array.
@@ -450,6 +462,34 @@ impl<T, const N: usize> StackRing<T, N> {
         unsafe { self.reserve_impl(n, true) }
     }
 
+    /// The producer's copy of `tail` (INV-SEQ-05).
+    ///
+    /// # Safety
+    ///
+    /// The caller follows the [producer contract](StackRing#producer-contract).
+    #[inline]
+    unsafe fn producer_tail(&self) -> u64 {
+        // Safety: only the producer reads or writes its copy, and the caller
+        // is the producer (INV-SW-01, INV-SEQ-05).
+        let tail = self.tail_shadow.with(|p| unsafe { *p });
+        debug_assert_shadow_matches!("tail", tail, self.tail.load(Ordering::Relaxed));
+        tail
+    }
+
+    /// The consumer's copy of `head` (INV-SEQ-05).
+    ///
+    /// # Safety
+    ///
+    /// The caller follows the [consumer contract](StackRing#consumer-contract).
+    #[inline]
+    unsafe fn consumer_head(&self) -> u64 {
+        // Safety: only the consumer reads or writes its copy, and the caller
+        // is the consumer (INV-SW-02, INV-SEQ-05).
+        let head = self.head_shadow.with(|p| unsafe { *p });
+        debug_assert_shadow_matches!("head", head, self.head.load(Ordering::Relaxed));
+        head
+    }
+
     /// The body of `reserve` (`partial = false`: all `n` slots or `None`)
     /// and `reserve_up_to` (`partial = true`: up to `n`). Either way it never
     /// asks for more than `free_space` reports, against the cached head or
@@ -466,7 +506,8 @@ impl<T, const N: usize> StackRing<T, N> {
         // A partial reservation never needs more than the whole buffer.
         let n = if n > N { N } else { n };
 
-        let tail = self.tail.load(Ordering::Relaxed);
+        // Safety: the caller is the producer (this function's contract).
+        let tail = unsafe { self.producer_tail() };
 
         // Fast path: check cached head
         // SAFETY: cached_head is only written by the producer (this code path)
@@ -540,7 +581,8 @@ impl<T, const N: usize> StackRing<T, N> {
     /// ```
     #[inline]
     pub unsafe fn commit(&self, n: usize) {
-        let tail = self.tail.load(Ordering::Relaxed);
+        // Safety: the caller is the producer (this function's contract).
+        let tail = unsafe { self.producer_tail() };
         let new_tail = tail.wrapping_add(n as u64);
         let head = self.head.load(Ordering::Relaxed);
 
@@ -553,6 +595,10 @@ impl<T, const N: usize> StackRing<T, N> {
         // INV-SEQ-03: No wrap-around (detects bugs, not real overflow)
         debug_assert_no_wrap!("tail", tail, new_tail);
 
+        // INV-SEQ-05: the copy first, then the atomic the consumer reads.
+        // Safety: only the producer writes its copy of tail, and the caller
+        // is the producer (INV-SW-01).
+        self.tail_shadow.with_mut(|p| unsafe { *p = new_tail });
         self.tail.store(new_tail, Ordering::Release);
     }
 
@@ -578,7 +624,8 @@ impl<T, const N: usize> StackRing<T, N> {
     /// - Call `advance(n)` after processing `n` items
     #[inline]
     pub unsafe fn peek(&self) -> Option<(*const T, usize)> {
-        let head = self.head.load(Ordering::Relaxed);
+        // Safety: the caller is the consumer (this function's contract).
+        let head = unsafe { self.consumer_head() };
 
         // Fast path: check cached tail
         // Safety: only the consumer reads or writes cached_tail (INV-SW-02).
@@ -636,7 +683,8 @@ impl<T, const N: usize> StackRing<T, N> {
     /// ```
     #[inline]
     pub unsafe fn advance(&self, n: usize) {
-        let head = self.head.load(Ordering::Relaxed);
+        // Safety: the caller is the consumer (this function's contract).
+        let head = unsafe { self.consumer_head() };
         let tail = self.tail.load(Ordering::Relaxed);
 
         // INV-SEQ-01: Bounded Count - can't consume more than available.
@@ -649,6 +697,10 @@ impl<T, const N: usize> StackRing<T, N> {
         // INV-SEQ-02: Monotonic Progress - head only increases
         debug_assert_monotonic!("head", head, new_head);
 
+        // INV-SEQ-05: the copy first, then the atomic the producer reads.
+        // Safety: only the consumer writes its copy of head, and the caller
+        // is the consumer (INV-SW-02).
+        self.head_shadow.with_mut(|p| unsafe { *p = new_head });
         self.head.store(new_head, Ordering::Release);
     }
 
@@ -678,7 +730,8 @@ impl<T, const N: usize> StackRing<T, N> {
     where
         F: FnMut(&T),
     {
-        let head = self.head.load(Ordering::Relaxed);
+        // Safety: the caller is the consumer (this function's contract).
+        let head = unsafe { self.consumer_head() };
         let tail = self.tail.load(Ordering::Acquire);
 
         let avail = crate::window::occupancy(tail, head);
@@ -706,7 +759,8 @@ impl<T, const N: usize> StackRing<T, N> {
     where
         F: FnMut(T),
     {
-        let head = self.head.load(Ordering::Relaxed);
+        // Safety: the caller is the consumer (this function's contract).
+        let head = unsafe { self.consumer_head() };
         let tail = self.tail.load(Ordering::Acquire);
 
         let avail = crate::window::occupancy(tail, head);
@@ -733,7 +787,8 @@ impl<T, const N: usize> StackRing<T, N> {
     where
         F: FnMut(&T),
     {
-        let head = self.head.load(Ordering::Relaxed);
+        // Safety: the caller is the consumer (this function's contract).
+        let head = unsafe { self.consumer_head() };
         let tail = self.tail.load(Ordering::Acquire);
 
         let avail = crate::window::occupancy(tail, head);
@@ -773,7 +828,9 @@ impl<T, const N: usize> StackRing<T, N> {
     where
         F: FnMut(T),
     {
-        let mut consumed = ConsumedHead::new(&self.head, head, None);
+        // Safety: the caller is the consumer, and no other consumer call on
+        // this ring runs until `consumed` drops (consumer contract, INV-SW-02).
+        let mut consumed = unsafe { ConsumedHead::new(&self.head, &self.head_shadow, head, None) };
 
         // At most two iterations: `read_window` returns the run from
         // `consumed.pos()` to `end` or to the end of the buffer, whichever

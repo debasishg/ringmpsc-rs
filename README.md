@@ -96,6 +96,25 @@ SPSC, 2M `u32` per round, with `enable_metrics` off and on. Medians of three rou
 
 Every run agreed with its median to within 8%. With 32-slot reservations, turning metrics on now costs about 1%, down from 22%. With 1-slot reservations, metrics on is now faster than metrics off. That fits #60's observation that a little extra work per commit slows the consumer enough to take larger batches per drain, but it wasn't profiled here. The other `throughput` and `drain` rows moved by less than 3% between the two, except contention (4P +5.9%; 8P −11%, with overlapping ranges), so the tables above stand.
 
+#### Shadow indices (#60)
+
+Each side keeps a private copy of the index it alone writes (INV-SEQ-05): the producer of `tail`, the consumer of `head`. It reads the copy instead of loading its own atomic right after storing it, which is slow on aarch64. Medians of three rounds, alternating `main` at `4283a1b` and the shadow-indices PR, with the first of each pair swapped every round. `main`'s tree ran the PR's `throughput.rs`, which adds `push/single_thread`.
+
+| Benchmark | `main` | Shadow indices | Change |
+|-----------|--------|----------------|--------|
+| `push`, one thread (push 1024, then drain) | 146 Melem/s | **435 Melem/s** | 2.98× |
+| SPSC, 1-slot reservations (`metrics/batch_1/off`) | 20.7 Melem/s | **163 Melem/s** | 7.9× |
+| SPSC, 32-slot reservations (`metrics/batch_32/off`) | 574 Melem/s | **827 Melem/s** | 1.44× |
+| Contention, 4P small ring | 64 Melem/s | **379 Melem/s** | 5.9× |
+| Contention, 8P small ring | 113 Melem/s | **582 Melem/s** | 5.2× |
+| SPSC (heap, `throughput`) | 7.37 Gelem/s | 9.78 Gelem/s | 1.33× |
+| SPSC heap ring (`stack_vs_heap`) | 6.48 Gelem/s | 8.07 Gelem/s | 1.25× |
+| SPSC stack ring (`stack_vs_heap`) | 9.07 Gelem/s | 10.78 Gelem/s | 1.19× |
+| MPSC heap 2P / 4P / 8P | 10.04 / 9.68 / 7.38 Gelem/s | 10.87 / 11.30 / 7.57 Gelem/s | 1.08 / 1.17 / 1.03× |
+| MPSC stack 2P / 4P / 8P | 16.52 / 12.27 / 7.47 Gelem/s | 19.12 / 12.40 / 7.23 Gelem/s | 1.16 / 1.01 / 0.97× |
+
+Ranges: `main` SPSC (`throughput`) 7.28–8.89, heap ring 6.36–7.29, MPSC heap 2P 8.96–10.15, 4P 9.54–10.73, contention 4P 56.1–66.2, 8P 96.5–114 Melem/s; shadow indices SPSC (`throughput`) 7.96–9.99, heap ring 7.13–8.31. The large-batch SPSC rows overlap between the two, so read their gains as "no worse". Every row with one-item operations gained 3–8×, and its shadow-indices runs stayed within 6% of their median: the cost was per operation, and it is gone. The stack 8P row is within its range (6.90–7.50). The tables above predate this change.
+
 #### Stack vs Heap (`--features stack-ring --bench stack_vs_heap`)
 
 | Benchmark | Heap | Stack | Stack ÷ Heap | Old method (heap / stack) |

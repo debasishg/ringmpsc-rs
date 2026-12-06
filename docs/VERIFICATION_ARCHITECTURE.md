@@ -35,7 +35,7 @@ flowchart TB
     subgraph DYNAMIC["4 · Run time: does the code misbehave?"]
         direction LR
         MIRI["<b>Miri</b><br/>UB, aliasing, data races"]
-        DA["<b>debug_assert!</b><br/>11 INV-* macros"]
+        DA["<b>debug_assert!</b><br/>20 INV-* macros"]
         ST["<b>stress tests</b><br/>integration_tests.rs"]
         LOOM["<b>loom</b><br/>bounded interleavings<br/>of the real rings"]
     end

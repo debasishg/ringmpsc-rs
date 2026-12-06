@@ -75,6 +75,33 @@ macro_rules! debug_assert_cached_head_lags {
     };
 }
 
+// =============================================================================
+// INV-SEQ-05: Shadow Indices
+// =============================================================================
+
+/// Assert that an owner's private copy of its index equals the atomic.
+///
+/// **Invariant**: outside a commit the producer's copy of `tail` equals
+/// `tail`, and outside a consume the consumer's copy of `head` equals
+/// `head` (INV-SEQ-05). Each side writes its copy, then stores the atomic,
+/// and nothing reads the copy in between.
+///
+/// `$atomic` is only evaluated in debug builds, so passing a load of the
+/// atomic costs nothing in release. `Relaxed` is enough: the owner is the
+/// atomic's only writer, so by coherence the load returns its last store.
+///
+/// Used in: `Ring` and `StackRing`, wherever the owner reads its copy
+macro_rules! debug_assert_shadow_matches {
+    ($name:expr, $shadow:expr, $atomic:expr) => {
+        debug_assert!(
+            $shadow == $atomic,
+            "INV-SEQ-05 violated: the shadow {} {} differs from the atomic",
+            $name,
+            $shadow
+        )
+    };
+}
+
 /// Assert that advancing head by `n` does not move it past tail.
 ///
 /// **Invariant**: `n ≤ tail - head`, so `head ≤ tail` after the advance
@@ -420,6 +447,7 @@ macro_rules! debug_assert_reservation_progress {
 pub(crate) use debug_assert_bounded_count;
 pub(crate) use debug_assert_cached_head_bound;
 pub(crate) use debug_assert_cached_head_lags;
+pub(crate) use debug_assert_shadow_matches;
 pub(crate) use debug_assert_wake_flag_owned;
 pub(crate) use debug_assert_reservation_progress;
 #[allow(unused_imports)]
