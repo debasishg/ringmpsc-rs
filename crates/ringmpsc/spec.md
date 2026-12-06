@@ -327,12 +327,12 @@ consumer: flag = 1;          fence(SeqCst);  recheck rings;  park
 | INV-DROP-01 | [tests/miri_tests.rs](tests/miri_tests.rs) + manual review | `invariants.rs` → `ring.rs`, `stack_ring.rs` `Drop` impls |
 | INV-DROP-02 | [tests/miri_tests.rs](tests/miri_tests.rs) | N/A (verified by Miri — `assume_init_read` + RAII) |
 | INV-DROP-03 | `DropTracker` unit tests in `ring.rs`, `stack_ring.rs`; [tests/consume_panic_tests.rs](tests/consume_panic_tests.rs) (panicking handler on every consume loop, also under Miri) | N/A (structural: `ConsumedHead` guard) |
-| INV-CH-01 | Config validation | `config.rs` assertions |
+| INV-CH-01 | [tla/ChannelMPSC.qnt](tla/ChannelMPSC.qnt) (`idsUnique`); `Registry` unit tests (`claims_up_to_max_then_full`) | `registry.rs` (`Registry::claim` hands out each id once) → `channel.rs` `register()` |
 | INV-CH-02 | Structural (single consumer API) | N/A (structural) |
 | INV-CH-03 | [tests/integration_tests.rs](tests/integration_tests.rs), [tests/miri_stack_overlap_test.rs](tests/miri_stack_overlap_test.rs) (concurrent, under Miri) | `invariants.rs` → `channel.rs`, `stack_channel.rs` |
-| INV-CH-06 | [tests/loom_tests.rs](tests/loom_tests.rs) (`loom_wake_flag_no_lost_wakeup`, `loom_wake_flag_no_lost_wakeup_after_clear`, on the real `WakeFlagImpl`); `ringmpsc-stream` `test_no_lost_wakeup_without_timer` | `invariants.rs` → `wake.rs` (`debug_assert_wake_flag_owned!`: the word still holds what the consumer last stored, so nothing else wrote it) |
+| INV-CH-06 | [tla/ChannelMPSC.qnt](tla/ChannelMPSC.qnt) (`noLostWakeup`; liveness `committedItemsConsumed`); [tests/loom_tests.rs](tests/loom_tests.rs) (`loom_wake_flag_no_lost_wakeup`, `loom_wake_flag_no_lost_wakeup_after_clear`, on the real `WakeFlagImpl`); `ringmpsc-stream` `test_no_lost_wakeup_without_timer` | `invariants.rs` → `wake.rs` (`debug_assert_wake_flag_owned!`: the word still holds what the consumer last stored, so nothing else wrote it) |
 | INV-CH-05 | [tests/loom_tests.rs](tests/loom_tests.rs) (`loom_gate_section_before_close_is_drained`, on the real gates), `gate.rs` unit tests | `invariants.rs` → `gate.rs` |
-| INV-CH-04 | [tests/loom_tests.rs](tests/loom_tests.rs) (`loom_register_vs_close`, `loom_register_never_exceeds_max`, on the real `Registry`; `loom_channel_closed_after_its_rings` and its stack twin, on the real channels), [tests/close_register_tests.rs](tests/close_register_tests.rs) | `invariants.rs` → `registry.rs` |
+| INV-CH-04 | [tla/ChannelMPSC.qnt](tla/ChannelMPSC.qnt) (`registryBound`, `noRegistrationAfterClose`, `channelClosedAfterRings`); [tests/loom_tests.rs](tests/loom_tests.rs) (`loom_register_vs_close`, `loom_register_never_exceeds_max`, on the real `Registry`; `loom_channel_closed_after_its_rings` and its stack twin, on the real channels), [tests/close_register_tests.rs](tests/close_register_tests.rs) | `invariants.rs` → `registry.rs` |
 | INV-MEM-04 | `unsafe trait` contract | N/A (proof obligation on implementor) |
 | INV-NUMA-02 | Non-Linux fallback path | `invariants.rs` → `numa.rs` non-Linux `allocate()` |
 | INV-ALLOC-01 | [tests/allocator_tests.rs](tests/allocator_tests.rs) | `allocator.rs` → `AlignedAllocator::allocate()` |
@@ -345,7 +345,7 @@ consumer: flag = 1;          fence(SeqCst);  recheck rings;  park
 
 The lock-free protocol is formally specified in [Quint](https://quint-lang.org/) for model checking. This complements the runtime `debug_assert!` checks and Loom tests. (The spec originated in TLA+; the `.tla`/`.cfg` pair was retired when Quint 0.32.0 gained the `leadsTo` temporal operator — see [docs/QUINT_0_32_UPGRADE.md](../../docs/QUINT_0_32_UPGRADE.md).)
 
-**Location**: [tla/RingSPSC.qnt](tla/RingSPSC.qnt) (safety), [tla/RingSPSCLiveness.qnt](tla/RingSPSCLiveness.qnt) (liveness)
+**Location**: [tla/RingSPSC.qnt](tla/RingSPSC.qnt) and [tla/RingSPSCLiveness.qnt](tla/RingSPSCLiveness.qnt) (one ring), [tla/ChannelMPSC.qnt](tla/ChannelMPSC.qnt) and [tla/ChannelMPSCLiveness.qnt](tla/ChannelMPSCLiveness.qnt) (the channel around the rings)
 
 ### What the Model Covers
 
@@ -355,7 +355,7 @@ One producer and one consumer on one ring, step by step as the code runs (#63):
 - The consumer reads two ways: **`recv`** (`readable` + `advance`) reads by `cached_tail` and reloads `tail` only when the cache shows nothing past `head`; **`consume_up_to`** / `consume_batch` load `tail` directly and leave `cached_tail` alone, so it can trail `head`. That is the state behind #17, and a `readable` that subtracted instead of comparing (the bug) fails `safetyInvariant` in four steps.
 - **`close`** stops new reservations; one made before the close still commits.
 
-Not covered here: `u64` wrap (see below), several producers, the registry, and the `WakeFlag` handshake (#63's second module).
+Not covered here: `u64` wrap (see below). Several producers, the registry and the `WakeFlag` handshake are in `ChannelMPSC.qnt` (below).
 
 ### Invariant Mapping
 
@@ -397,11 +397,37 @@ quint verify RingSPSC.qnt --main=RingSPSC --invariant=safetyInvariant --backend=
 quint verify RingSPSCLiveness.qnt --main=RingSPSCLiveness --temporal=eventuallyConsumed --backend=tlc
 quint verify RingSPSCLiveness.qnt --main=RingSPSCLiveness --temporal=producerProgress --backend=tlc
 
+# The channel: registry, close, WakeFlag (about 968,000 states; safety ~10 s, liveness ~40 s)
+quint verify ChannelMPSC.qnt --main=ChannelMPSC --invariant=safetyInvariant --backend=tlc
+quint verify ChannelMPSCLiveness.qnt --main=ChannelMPSCLiveness --temporal=committedItemsConsumed --backend=tlc
+
 # Symbolic model checking via Apalache (complementary, requires JDK 21+)
 quint verify RingSPSC.qnt --main=RingSPSC --invariant=safetyInvariant
 ```
 
 See [tla/README.md](tla/README.md) for prerequisites and detailed instructions.
+
+### The Channel Model (`ChannelMPSC.qnt`)
+
+Three producers try to register on a channel of two rings, each registered producer sends two items, and one consumer drains. Each ring is reduced to its `tail` and `head`; `RingSPSC.qnt` covers the ring itself.
+
+- **Registration and close (INV-CH-04).** `register` claims the next id with one read-modify-write, or fails when the registry is closed or full. `close` sets the closed bit and reads the count in one `fetch_or`, closes the counted rings one by one, then sets the channel flag.
+- **Sending.** A producer sends in two steps, as `push` does: `reserve`, which fails and stops the producer if its ring is closed, then `commit`, which always publishes. So a reservation taken before `close` can commit after it, as INV-CH-04 allows.
+- **The wake handshake (INV-CH-06).** After each commit a producer runs `producer_should_wake` (fence, load the flag, notify if set). The consumer follows `RingReceiver::poll_next`: `consumer_is_awake`, drain every registered ring, and if that found nothing, `consumer_will_park` (set the flag, fence), recheck every ring, and park unless the recheck found items. A notify sent before the consumer parks is kept, as `tokio::sync::Notify` keeps a permit.
+- **Memory.** An interleaving model is sequentially consistent, so the fences would mean nothing. The two stores of the handshake, a producer's `tail` and the consumer's flag, therefore go into a FIFO store buffer and reach memory one at a time, oldest first, in later steps; a fence waits for its own thread's buffer to drain. That is the reordering the two `SeqCst` fences stop. With either fence removed (`PRODUCER_FENCE` / `CONSUMER_FENCE = false`), TLC finds the lost wake-up: the producer's `tail` store is still buffered when it reads the flag as 0, and the consumer's recheck reads the old `tail` and parks.
+- **What the model leaves out of the receiver.** Every pass drains each ring fully; the real `poll_next` gates its first drain on `data_pending` and caps each drain at `batch_hint`. There is no `poll_timer` fallback (the property holds without it), and the consumer never ends the stream on `is_closed()`. Ending the stream after a close, without stranding an item committed late, is INV-CH-05's send gates, which the loom tests cover, not this model.
+
+| Spec Invariant | Quint Element | Description |
+|----------------|---------------|-------------|
+| INV-CH-04 | `registryBound`, `noRegistrationAfterClose`, `channelClosedAfterRings` | Never more producers than rings; no registration after the close's `fetch_or`; the channel reports closed only after every registered ring is |
+| INV-CH-01 | `idsUnique` | Each registered producer has its own ring |
+| INV-CH-06 | `noLostWakeup` | The consumer is never parked, with no notify pending, while a committed item waits and no producer is left to check the flag |
+| — | `consumedPublished` | The consumer takes only what is published |
+| Liveness | `committedItemsConsumed` | Once the producers are done, every committed item is consumed (with fairness for the consumer, the producers and the store buffers; none for `close`) |
+
+Planted bugs that fail it: either fence removed, the flag set after the recheck instead of before, a registration that ignores the closed bit, a channel flag set before the rings are closed, and a close that reads a stale count. Both fence removals also fail `committedItemsConsumed`, and so does dropping the consumer's fairness.
+
+There is no MBT driver for this module: its traces depend on when buffered stores reach memory, which a replay on the real code can't control. The loom tests run the same handshake and registry on the real code (`loom_wake_flag_no_lost_wakeup*`, `loom_commit_then_wake_flag_on_the_real_ring`, `loom_register_*`).
 
 ### Design Decision: Unbounded Integers
 

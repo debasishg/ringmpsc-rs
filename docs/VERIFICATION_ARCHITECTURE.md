@@ -12,6 +12,7 @@ flowchart TB
         direction LR
         QS["<b>Quint</b> · RingSPSC.qnt<br/>safety invariants<br/><i>quint run, TLC, Apalache</i><br/>bounded: CAPACITY = 4"]
         QL["<b>Quint</b> · RingSPSCLiveness.qnt<br/>leadsTo, weakFair<br/><i>TLC</i><br/>bounded"]
+        QC["<b>Quint</b> · ChannelMPSC.qnt (+ Liveness)<br/>registry, close, WakeFlag<br/>with store buffers<br/><i>TLC</i>, bounded"]
         VP["<b>Verus</b> · protocol.rs, slots.rs<br/>VerusSync state machines<br/><i>Z3</i><br/>every capacity"]
     end
 
@@ -59,6 +60,7 @@ Solid arrows mean the tool checks that artifact directly. Dashed arrows mean the
 | **Quint**, `quint run` | Does a random walk of the protocol ever break an invariant? | `RingSPSC.qnt` | the model | evidence |
 | **Quint** + TLC / Apalache | Does *any* reachable state break it? | `RingSPSC.qnt` | the model, `CAPACITY = 4`, `MAX_ITEMS = 8` | proof, for that bound |
 | **Quint** liveness | If the consumer keeps running, does every item get consumed, and does a producer waiting on a stale cache get space? | `RingSPSCLiveness.qnt` | the model, bounded | proof, for that bound |
+| **Quint**, channel | Can registration race `close`, or can a parked consumer miss a wake-up, even with stores delayed in a store buffer? | `ChannelMPSC.qnt`, `ChannelMPSCLiveness.qnt` | the model, 3 producers, 2 rings, 2 items each | proof, for that bound |
 | **Verus** protocol | Are the invariants inductive, so they hold for every capacity and history? | `protocol.rs` | the model, unbounded | proof |
 | **Verus** arithmetic | Are masking, `len`, `space` and `contiguous` right for every input? | `arith.rs` (same bodies as `ring.rs`) | a copy of the code, unbounded | proof |
 | **Lean 4** (`crates/ringmpsc/lean/`) | Is the index and window arithmetic that `Ring` and `StackRing` hand to their `unsafe` code right, and panic-free, for every input? | `window.rs`, translated to Lean by Charon + Aeneas (no hand-written model) | the production arithmetic, unbounded; protocol premises (INV-SEQ-01/03/04, INV-MEM-02) assumed | proof |
@@ -83,8 +85,9 @@ Solid arrows mean the tool checks that artifact directly. Dashed arrows mean the
 | Cache soundness (`cached_head`, `cached_tail`) | ✅ bounded ¹ | ✅ | 🟡 ⁵ | 🟡 | ⬜ | 🟡 | ✅ | 🟡 ⁷ |
 | Index arithmetic, wrap-around | ⬜ | ✅ | ✅ ⁶ | 🟡 | ⬜ | 🟡 | ⬜ | 🟡 |
 | Liveness (no stuck items) | ✅ bounded | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ |
-| One producer, one consumer per ring | 🟡 assumed | ✅ verified ring ⁴ | ⬜ | ⬜ | ✅ | ✅ repro | ⬜ | ⬜ |
+| One producer, one consumer per ring | 🟡 one ring per producer (`idsUnique`); one consumer assumed | ✅ verified ring ⁴ | ⬜ | ⬜ | ✅ | ✅ repro | ⬜ | ⬜ |
 | Memory orderings (`Acquire`/`Release`) | ⬜ | ⬜ ² | ⬜ | ⬜ | ⬜ | ✅ | ✅ replica | ⬜ |
+| `SeqCst` fences (`WakeFlag` handshake) | ✅ bounded ⁸ | ⬜ ² | ⬜ | ⬜ | ⬜ | ⬜ | ✅ | ⬜ |
 | Aliasing (`&mut` uniqueness, retags) | ⬜ | ⬜ | ⬜ | ⬜ | 🟡 | ✅ | ⬜ | ⬜ |
 | Uninitialized reads, double free | ⬜ | 🟡 ³ | ⬜ | ⬜ | ⬜ | ✅ | ⬜ | ⬜ |
 
@@ -95,6 +98,7 @@ Solid arrows mean the tool checks that artifact directly. Dashed arrows mean the
 5. `free_space_stale_conservative`: a stale `cached_head` never reports more free space than the real `head`, given INV-SEQ-04 (`cached_head ≤ head`, `tail - cached_head ≤ cap`) as premises.
 6. On the production `window.rs`, every input: `slot_index`, `occupancy`, `free_space`, `write_window`, `read_window`, `consume_count`, plus `reservation_disjoint` (an allowed reservation never maps to a slot in `[head, tail)`). Real `u64` arithmetic and both `usize` widths; sequence wrap past `u64::MAX` is excluded by INV-SEQ-03.
 7. Producer cache only: `debug_assert_cached_head_lags!` and `debug_assert_cached_head_bound!` check INV-SEQ-04 (`cached_head ≤ head`, `tail - cached_head ≤ cap`) in the `reserve` fast path of `Ring` and `StackRing`. CI runs them in an optimized build with debug assertions on. Nothing checks `cached_tail` at runtime.
+8. `ChannelMPSC.qnt` gives the handshake's two stores a FIFO store buffer, so removing either `SeqCst` fence produces a lost wake-up. It models no other ordering: the rings' Release/Acquire pairs are loom's (row above).
 
 ## Quint and Verus: the overlap
 
@@ -151,6 +155,7 @@ Every bug that reached code so far was UB that only Miri could *confirm*. But mo
 | Quint simulation | `quint run crates/ringmpsc/tla/RingSPSC.qnt --main=RingSPSC --invariant=safetyInvariant` |
 | Quint exhaustive | `quint verify crates/ringmpsc/tla/RingSPSC.qnt --main=RingSPSC --invariant=safetyInvariant --backend=tlc` |
 | Quint liveness | `quint verify crates/ringmpsc/tla/RingSPSCLiveness.qnt --main=RingSPSCLiveness --temporal=eventuallyConsumed --backend=tlc` (and `--temporal=producerProgress`) |
+| Quint channel model | `quint verify crates/ringmpsc/tla/ChannelMPSC.qnt --main=ChannelMPSC --invariant=safetyInvariant --backend=tlc`; `quint verify crates/ringmpsc/tla/ChannelMPSCLiveness.qnt --main=ChannelMPSCLiveness --temporal=committedItemsConsumed --backend=tlc` |
 | Model-based testing | `cargo test -p ringmpsc-rs --test quint_mbt --features quint-mbt --release` |
 | proptest, stress, unit, doctests | `cargo test --workspace --release` |
 | Miri | `cargo +nightly miri test -p ringmpsc-rs --features stack-ring --test miri_tests` (also `miri_overlap_test`, `miri_double_consumer_test` and `miri_stack_overlap_test`, which need `MIRIFLAGS="-Zmiri-preemption-rate=0.1"`; for Tree Borrows add `-Zmiri-tree-borrows` to the same `MIRIFLAGS`) |

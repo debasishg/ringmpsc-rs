@@ -8,7 +8,7 @@ See the workspace-level [`SKILLS.md`](../../SKILLS.md) for the full hierarchy.
 | Skill | Command | What it checks |
 |-------|---------|---------------|
 | Concurrency verification | `/verify-concurrency` | Loom exhaustive state-space exploration of all atomic interleavings + Miri undefined behaviour detection for `unsafe`/`MaybeUninit` code |
-| Formal spec verification | `/verify-spec` | Quint model checking (`RingSPSC.qnt` safety + `RingSPSCLiveness.qnt` liveness via TLC backend) + Quint model-based tests replaying ITF traces against the Rust implementation |
+| Formal spec verification | `/verify-spec` | Quint model checking via the TLC backend: the ring (`RingSPSC.qnt` safety, `RingSPSCLiveness.qnt` liveness) and the channel (`ChannelMPSC.qnt` safety, `ChannelMPSCLiveness.qnt` liveness) + Quint model-based tests replaying ITF traces against the Rust implementation |
 | Invariant sync | `/verify-invariants` | Cross-checks every `INV-*` ID in `spec.md` against `debug_assert!` macros in `src/invariants.rs` |
 
 Run all three at once with `/verify`, which also checks the Lean proofs of `window.rs` (`crates/ringmpsc/lean/scripts/check.sh`).
@@ -48,6 +48,8 @@ Run all three at once with `/verify`, which also checks the Lean proofs of `wind
 | `src/invariants.rs` | `debug_assert!` macros enforcing spec invariants at runtime |
 | `tla/RingSPSC.qnt` | Quint formal model: safety invariants + ITF trace source |
 | `tla/RingSPSCLiveness.qnt` | Quint liveness properties (requires Quint >= 0.32.0) |
+| `tla/ChannelMPSC.qnt` | Quint model of the channel: registry, `close`, `WakeFlag` handshake with store buffers (INV-CH-01/04/06) |
+| `tla/ChannelMPSCLiveness.qnt` | Channel liveness: every committed item is consumed despite parking |
 | `FAQ.md` | Design rationale |
 | `PERFORMANCE.md` | Benchmark analysis |
 | `ring-optimization.md` | Low-level optimization analysis (cache, NUMA, atomics, allocator) |
