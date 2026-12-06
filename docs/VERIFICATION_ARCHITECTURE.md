@@ -85,8 +85,9 @@ Solid arrows mean the tool checks that artifact directly. Dashed arrows mean the
 | Cache soundness (`cached_head`, `cached_tail`) | ✅ bounded ¹ | ✅ | 🟡 ⁵ | 🟡 | ⬜ | 🟡 | ✅ | 🟡 ⁷ |
 | Index arithmetic, wrap-around | ⬜ | ✅ | ✅ ⁶ | 🟡 | ⬜ | 🟡 | ⬜ | 🟡 |
 | Liveness (no stuck items) | ✅ bounded | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ |
-| One producer, one consumer per ring | 🟡 assumed | ✅ verified ring ⁴ | ⬜ | ⬜ | ✅ | ✅ repro | ⬜ | ⬜ |
-| Memory orderings (`Acquire`/`Release`) | 🟡 ⁸ | ⬜ ² | ⬜ | ⬜ | ⬜ | ✅ | ✅ replica | ⬜ |
+| One producer, one consumer per ring | 🟡 one ring per producer (`idsUnique`); one consumer assumed | ✅ verified ring ⁴ | ⬜ | ⬜ | ✅ | ✅ repro | ⬜ | ⬜ |
+| Memory orderings (`Acquire`/`Release`) | ⬜ | ⬜ ² | ⬜ | ⬜ | ⬜ | ✅ | ✅ replica | ⬜ |
+| `SeqCst` fences (`WakeFlag` handshake) | ✅ bounded ⁸ | ⬜ ² | ⬜ | ⬜ | ⬜ | ⬜ | ✅ | ⬜ |
 | Aliasing (`&mut` uniqueness, retags) | ⬜ | ⬜ | ⬜ | ⬜ | 🟡 | ✅ | ⬜ | ⬜ |
 | Uninitialized reads, double free | ⬜ | 🟡 ³ | ⬜ | ⬜ | ⬜ | ✅ | ⬜ | ⬜ |
 
@@ -97,7 +98,7 @@ Solid arrows mean the tool checks that artifact directly. Dashed arrows mean the
 5. `free_space_stale_conservative`: a stale `cached_head` never reports more free space than the real `head`, given INV-SEQ-04 (`cached_head ≤ head`, `tail - cached_head ≤ cap`) as premises.
 6. On the production `window.rs`, every input: `slot_index`, `occupancy`, `free_space`, `write_window`, `read_window`, `consume_count`, plus `reservation_disjoint` (an allowed reservation never maps to a slot in `[head, tail)`). Real `u64` arithmetic and both `usize` widths; sequence wrap past `u64::MAX` is excluded by INV-SEQ-03.
 7. Producer cache only: `debug_assert_cached_head_lags!` and `debug_assert_cached_head_bound!` check INV-SEQ-04 (`cached_head ≤ head`, `tail - cached_head ≤ cap`) in the `reserve` fast path of `Ring` and `StackRing`. CI runs them in an optimized build with debug assertions on. Nothing checks `cached_tail` at runtime.
-8. `ChannelMPSC.qnt` models store buffering for the `WakeFlag` handshake only: removing either `SeqCst` fence there produces a lost wake-up. The rings' Release/Acquire pairs aren't modelled; loom covers them.
+8. `ChannelMPSC.qnt` gives the handshake's two stores a FIFO store buffer, so removing either `SeqCst` fence produces a lost wake-up. It models no other ordering: the rings' Release/Acquire pairs are loom's (row above).
 
 ## Quint and Verus: the overlap
 

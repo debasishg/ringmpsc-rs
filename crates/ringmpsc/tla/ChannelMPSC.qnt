@@ -10,8 +10,12 @@
 //   - `close` sets the registry's closed bit (reading the count in the same
 //     read-modify-write), closes the rings it counted, one by one, and only
 //     then sets the channel's `closed` flag.
-//   - After each commit a producer calls `producer_should_wake` (fence, then
-//     load the flag) and notifies the consumer if the flag is set.
+//   - A producer sends in two steps, as `push` does: reserve (fails, and the
+//     producer stops, if its ring is closed) and commit (always publishes).
+//     So a reservation taken before `close` may commit after it, as
+//     INV-CH-04 allows. After each commit the producer calls
+//     `producer_should_wake` (fence, then load the flag) and notifies the
+//     consumer if the flag is set.
 //   - The consumer runs as `RingReceiver::poll_next` does: mark itself
 //     awake, drain every registered ring; if it found nothing, set the flag
 //     (`consumer_will_park`: store, then fence), recheck every ring, and
@@ -21,13 +25,20 @@
 //
 // Memory. An interleaving model is sequentially consistent, which would
 // make the fences meaningless. So the two stores of the handshake, a
-// producer's `tail` and the consumer's flag, go into a store buffer first
-// and reach memory in a later step (`flushTail`, `flushFlag`). A load by
+// producer's `tail` and the consumer's flag, go into a FIFO store buffer
+// first and reach memory one at a time, oldest first, in later steps
+// (`flushTail`, `flushFlag`). A load by
 // another thread reads memory. A fence waits until its own thread's buffer
 // is empty. That is the store-buffering reordering the two `SeqCst` fences
 // exist to stop: with either fence removed (PRODUCER_FENCE or
 // CONSUMER_FENCE = false), both loads can read the old values and the
 // consumer parks with an item no one will tell it about.
+//
+// Simplified from the real receiver: every pass drains each ring fully
+// (the code gates its first drain on `data_pending` and caps every drain at
+// `batch_hint`), there is no `poll_timer` fallback, and the consumer never
+// ends the stream on `is_closed()` (`finish`). Ending the stream after a
+// close is INV-CH-05's gates, covered by the loom tests, not this model.
 //
 // Run with:
 //   quint test ChannelMPSC.qnt --main=ChannelMPSC
@@ -60,7 +71,7 @@ module ChannelMPSC {
     val PRODUCERS = 0.to(N_PRODUCERS - 1)
     val RINGS = 0.to(MAX_PRODUCERS - 1)
 
-    /// An empty store buffer, or an unregistered producer's ring id.
+    /// An unregistered producer's ring id.
     val NONE = -1
 
     // =========================================================================
@@ -72,9 +83,10 @@ module ChannelMPSC {
     var reg_closed: bool
 
     // --- Producers ---
-    /// "unregistered", "ready" (may commit), "checking" (committed, about to
-    /// call `producer_should_wake`), "done" (finished, or failed to register
-    /// or to push on a closed ring).
+    /// "unregistered", "ready" (may reserve), "reserved" (holds a slot, may
+    /// commit), "checking" (committed, about to call `producer_should_wake`),
+    /// "done" (finished, or failed to register or to reserve on a closed
+    /// ring).
     var pc: int -> str
     var pid: int -> int
     var sent: int -> int
@@ -82,8 +94,8 @@ module ChannelMPSC {
     // --- Rings ---
     /// `tail` as other threads see it.
     var tail_mem: int -> int
-    /// The ring's producer's store of `tail` not yet visible; NONE if none.
-    var tail_buf: int -> int
+    /// The ring's producer's stores of `tail` not yet visible, oldest first.
+    var tail_buf: int -> List[int]
     var hd: int -> int
     var ring_closed: int -> bool
 
@@ -105,8 +117,8 @@ module ChannelMPSC {
     var found: bool
     /// The flag as producers see it.
     var flag_mem: int
-    /// The consumer's store of the flag not yet visible; NONE if none.
-    var flag_buf: int
+    /// The consumer's stores of the flag not yet visible, oldest first.
+    var flag_buf: List[int]
     /// The value the consumer last stored (`WakeConsumerImpl::parked`).
     var cflag: int
     /// A notify the consumer hasn't taken yet (the `Notify` permit).
@@ -116,9 +128,12 @@ module ChannelMPSC {
     // HELPERS
     // =========================================================================
 
-    /// `tail` as the ring's producer sees it: its own pending store first.
-    def ownTail(i: int): int =
-        if (tail_buf.get(i) != NONE) tail_buf.get(i) else tail_mem.get(i)
+    /// The last value a store buffer holds, or `mem` if it is empty.
+    def newest(buf: List[int], mem: int): int =
+        if (buf.length() > 0) buf.nth(buf.length() - 1) else mem
+
+    /// `tail` as the ring's producer sees it: its own newest store first.
+    def ownTail(i: int): int = newest(tail_buf.get(i), tail_mem.get(i))
 
     /// The registered ring ids.
     def registered: Set[int] = 0.to(count - 1)
@@ -178,7 +193,7 @@ module ChannelMPSC {
         pid' = PRODUCERS.mapBy(_ => NONE),
         sent' = PRODUCERS.mapBy(_ => 0),
         tail_mem' = RINGS.mapBy(_ => 0),
-        tail_buf' = RINGS.mapBy(_ => NONE),
+        tail_buf' = RINGS.mapBy(_ => List()),
         hd' = RINGS.mapBy(_ => 0),
         ring_closed' = RINGS.mapBy(_ => false),
         closer' = "idle",
@@ -190,7 +205,7 @@ module ChannelMPSC {
         ci' = 0,
         found' = false,
         flag_mem' = 0,
-        flag_buf' = NONE,
+        flag_buf' = List(),
         cflag' = 0,
         permit' = false,
     }
@@ -236,21 +251,27 @@ module ChannelMPSC {
         consumerUnchanged,
     }
 
-    /// `push`: on a closed ring it fails and the producer stops; otherwise
-    /// the commit's Release store of `tail` enters the store buffer.
-    action commit(p: int): bool = all {
+    /// `reserve`: fails on a closed ring, and the producer stops.
+    action reserve(p: int): bool = all {
         pc.get(p) == "ready",
         sent.get(p) < ITEMS,
+        pc' = pc.set(p, if (ring_closed.get(pid.get(p))) "done" else "reserved"),
+        pid' = pid,
+        sent' = sent,
+        registryUnchanged,
+        ringsUnchanged,
+        closerUnchanged,
+        consumerUnchanged,
+    }
+
+    /// `commit`: publishes even if the ring closed since the reservation.
+    /// Its Release store of `tail` enters the store buffer.
+    action commit(p: int): bool = all {
+        pc.get(p) == "reserved",
         val i = pid.get(p)
-        if (ring_closed.get(i)) all {
-            pc' = pc.set(p, "done"),
-            sent' = sent,
-            tail_buf' = tail_buf,
-        } else all {
-            pc' = pc.set(p, "checking"),
-            sent' = sent.set(p, sent.get(p) + 1),
-            tail_buf' = tail_buf.set(i, ownTail(i) + 1),
-        },
+        tail_buf' = tail_buf.set(i, tail_buf.get(i).append(ownTail(i) + 1)),
+        pc' = pc.set(p, "checking"),
+        sent' = sent.set(p, sent.get(p) + 1),
         pid' = pid,
         tail_mem' = tail_mem,
         hd' = hd,
@@ -264,7 +285,7 @@ module ChannelMPSC {
     /// reach memory), load the flag, notify if it is set.
     action check(p: int): bool = all {
         pc.get(p) == "checking",
-        PRODUCER_FENCE implies tail_buf.get(pid.get(p)) == NONE,
+        PRODUCER_FENCE implies tail_buf.get(pid.get(p)).length() == 0,
         pc' = pc.set(p, if (sent.get(p) == ITEMS) "done" else "ready"),
         permit' = (permit or flag_mem == 1),
         pid' = pid,
@@ -278,18 +299,18 @@ module ChannelMPSC {
 
     action producerStep = {
         nondet p = PRODUCERS.oneOf()
-        any { register(p), commit(p), check(p) }
+        any { register(p), reserve(p), commit(p), check(p) }
     }
 
     // =========================================================================
     // MEMORY
     // =========================================================================
 
-    /// A producer's pending `tail` store reaches memory.
+    /// A producer's oldest pending `tail` store reaches memory.
     action flushTail(i: int): bool = all {
-        tail_buf.get(i) != NONE,
-        tail_mem' = tail_mem.set(i, tail_buf.get(i)),
-        tail_buf' = tail_buf.set(i, NONE),
+        tail_buf.get(i).length() > 0,
+        tail_mem' = tail_mem.set(i, tail_buf.get(i).head()),
+        tail_buf' = tail_buf.set(i, tail_buf.get(i).tail()),
         hd' = hd,
         ring_closed' = ring_closed,
         registryUnchanged,
@@ -298,11 +319,11 @@ module ChannelMPSC {
         consumerUnchanged,
     }
 
-    /// The consumer's pending flag store reaches memory.
+    /// The consumer's oldest pending flag store reaches memory.
     action flushFlag = all {
-        flag_buf != NONE,
-        flag_mem' = flag_buf,
-        flag_buf' = NONE,
+        flag_buf.length() > 0,
+        flag_mem' = flag_buf.head(),
+        flag_buf' = flag_buf.tail(),
         cpc' = cpc, cnt' = cnt, ci' = ci, found' = found, cflag' = cflag, permit' = permit,
         registryUnchanged,
         producersUnchanged,
@@ -366,8 +387,8 @@ module ChannelMPSC {
 
     /// The consumer's store of the flag (`WakeConsumerImpl` writes only on a
     /// change).
-    def storeFlag(v: int): (int, int) =
-        if (cflag != v) (v, v) else (flag_buf, cflag)
+    def storeFlag(v: int): (List[int], int) =
+        if (cflag != v) (flag_buf.append(v), v) else (flag_buf, cflag)
 
     /// Start of `poll_next`: `consumer_is_awake`, then a pass over the rings
     /// registered now.
@@ -442,7 +463,7 @@ module ChannelMPSC {
     /// memory), then start the recheck over the rings registered now.
     action consumerFence = all {
         cpc == "fence",
-        CONSUMER_FENCE implies flag_buf == NONE,
+        CONSUMER_FENCE implies flag_buf.length() == 0,
         cpc' = "recheck",
         cnt' = count,
         ci' = 0,
@@ -526,8 +547,46 @@ module ChannelMPSC {
         .then(all { assert(ring_closed.get(0)), assert(not(chan_closed)), stutter })
         .then(closeNext)
         .then(all { assert(chan_closed), assert(channelClosedAfterRings), stutter })
-        .then(commit(0))
+        .then(reserve(0))
         .then(all { assert(pc.get(0) == "done"), assert(sent.get(0) == 0), stutter })
+    }
+
+    /// A reservation taken before `close` still commits after it, and the
+    /// consumer takes the item.
+    run commitAfterCloseTest = {
+        init
+        .then(register(0))
+        .then(reserve(0))
+        .then(closeStart).then(closeNext).then(closeNext)
+        .then(all { assert(chan_closed), stutter })
+        .then(commit(0)).then(flushTail(0)).then(check(0))
+        .then(all { assert(tail_mem.get(0) == 1), stutter })
+        .then(reserve(0))
+        .then(all { assert(pc.get(0) == "done"), assert(sent.get(0) == 1), stutter })
+        .then(consumerStart).then(consumerVisit)
+        .then(all { assert(hd.get(0) == 1), stutter })
+    }
+
+    /// Flag stores reach memory in order: a buffered 0 isn't overwritten
+    /// by the next 1, so a producer can read the 0 in between.
+    run flagStoresInOrderTest = {
+        init
+        .then(consumerStart).then(consumerPassDone)
+        .then(consumerWillPark).then(flushFlag).then(consumerFence)
+        .then(consumerPassDone)
+        .then(all { assert(cpc == "parked"), assert(flag_mem == 1), stutter })
+        .then(register(0)).then(reserve(0)).then(commit(0)).then(flushTail(0)).then(check(0))
+        .then(consumerWake)
+        .then(consumerStart)
+        .then(all { assert(flag_buf == [0]), stutter })
+        .then(consumerVisit).then(consumerPassDone)
+        .then(consumerStart).then(consumerVisit).then(consumerPassDone)
+        .then(consumerWillPark)
+        .then(all { assert(flag_buf == [0, 1]), assert(flag_mem == 1), stutter })
+        .then(flushFlag)
+        .then(all { assert(flag_mem == 0), assert(flag_buf == [1]), stutter })
+        .then(flushFlag)
+        .then(all { assert(flag_mem == 1), stutter })
     }
 
     /// The consumer's flag reaches memory before its recheck; a producer
@@ -540,7 +599,7 @@ module ChannelMPSC {
         .then(consumerWillPark).then(flushFlag).then(consumerFence)
         .then(consumerVisit).then(consumerPassDone)   // recheck: empty
         .then(all { assert(cpc == "parked"), stutter })
-        .then(commit(0)).then(flushTail(0)).then(check(0))
+        .then(reserve(0)).then(commit(0)).then(flushTail(0)).then(check(0))
         .then(all { assert(permit), assert(noLostWakeup), stutter })
         .then(consumerWake)
         .then(consumerStart).then(consumerVisit)
@@ -553,7 +612,7 @@ module ChannelMPSC {
         init
         .then(register(0))
         .then(consumerStart).then(consumerVisit).then(consumerPassDone)
-        .then(commit(0)).then(flushTail(0))
+        .then(reserve(0)).then(commit(0)).then(flushTail(0))
         .then(consumerWillPark).then(flushFlag).then(consumerFence)
         .then(consumerVisit).then(consumerPassDone)
         .then(all { assert(cpc == "start"), assert(hd.get(0) == 1), stutter })

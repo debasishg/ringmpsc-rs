@@ -24,7 +24,7 @@ The verification strategy uses multiple complementary layers:
 
 ## 1. TLA+ Specification (Historical Reference)
 
-**Files**: [tla/RingSPSC.qnt](../crates/ringmpsc/tla/RingSPSC.qnt) (safety), [tla/RingSPSCLiveness.qnt](../crates/ringmpsc/tla/RingSPSCLiveness.qnt) (liveness)
+**Files**: [tla/RingSPSC.qnt](../crates/ringmpsc/tla/RingSPSC.qnt) (safety), [tla/RingSPSCLiveness.qnt](../crates/ringmpsc/tla/RingSPSCLiveness.qnt) (liveness); for the channel around the rings (registry, `close`, `WakeFlag`), [tla/ChannelMPSC.qnt](../crates/ringmpsc/tla/ChannelMPSC.qnt) and [tla/ChannelMPSCLiveness.qnt](../crates/ringmpsc/tla/ChannelMPSCLiveness.qnt)
 
 > **Note on source of truth**: TLA+ was the original formal specification. The **Quint specs
 > are now the only formal artifacts** - all invariants, actions, and tests live in Quint.
@@ -80,6 +80,10 @@ quint verify RingSPSC.qnt --main=RingSPSC --invariant=safetyInvariant --backend=
 
 # Liveness (requires Quint ≥ 0.32.0 + JDK 21+)
 quint verify RingSPSCLiveness.qnt --main=RingSPSCLiveness --temporal=eventuallyConsumed --backend=tlc
+
+# The channel model: safety, then liveness
+quint verify ChannelMPSC.qnt --main=ChannelMPSC --invariant=safetyInvariant --backend=tlc
+quint verify ChannelMPSCLiveness.qnt --main=ChannelMPSCLiveness --temporal=committedItemsConsumed --backend=tlc
 ```
 
 **Output**: Explores all reachable states, reports any invariant violations with counterexample traces.
@@ -383,6 +387,11 @@ quint verify RingSPSC.qnt --main=RingSPSC --invariant=safetyInvariant --backend=
 # Exhaustive liveness checking (requires Quint ≥ 0.32.0 + JDK 21+)
 cd crates/ringmpsc/tla
 quint verify RingSPSCLiveness.qnt --main=RingSPSCLiveness --temporal=eventuallyConsumed --backend=tlc
+
+# The channel model (registry, close, WakeFlag): safety and liveness
+cd crates/ringmpsc/tla
+quint verify ChannelMPSC.qnt --main=ChannelMPSC --invariant=safetyInvariant --backend=tlc
+quint verify ChannelMPSCLiveness.qnt --main=ChannelMPSCLiveness --temporal=committedItemsConsumed --backend=tlc
 
 # Quint simulation with invariant checking (Rust backend, fast)
 quint run RingSPSC.qnt --main=RingSPSC --invariant=safetyInvariant
