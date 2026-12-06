@@ -185,6 +185,21 @@ The method is the one described under the M1 heading. The "Old method" columns a
 
 Every row varied by under 8% across runs. The SPSC, MPSC and larger Batch rows rose 3.2–5.5×. Unlike the M1, where MPSC peaks at 2P, throughput here keeps rising up to 8P, which still leaves a core per thread. Both contention rows fell, by about half at 4P. They push one item per reservation into a 4K-slot ring, so the consumer often finds the rings empty and the producers often find them full. Both sides now back off (spin, then yield) where the old code spun once. That is a possible cause; it wasn't measured separately.
 
+#### Metrics (`--bench throughput -- metrics`)
+
+The same benchmark as on the M1: SPSC, 2M `u32` per round, with `enable_metrics` off and on. Medians of three rounds, alternating `main` at `6b46e32` and #71 at `54e7ce9` (`main`'s tree ran #71's `throughput.rs`), with the first of each pair swapped every round.
+
+| Reservation | Metrics | `main` | #71 |
+|-------------|---------|--------|-----|
+| 32 slots | off | 505 Melem/s | 514 Melem/s |
+| 32 slots | on | 340 Melem/s | **844 Melem/s** |
+| 1 slot | off | 15.7 Melem/s | 16.9 Melem/s |
+| 1 slot | on | 10.9 Melem/s | **25.9 Melem/s** |
+
+Ranges: `main` 32 off 499–555, 32 on 301–347, 1 off 15.7–18.0; #71 1 off 16.0–19.6, 1 on 17.4–30.1 Melem/s. On `main`, turning metrics on costs 33% with 32-slot reservations (22% on the M1). With #71, metrics on is faster than metrics off in both rows: by 64% with 32-slot reservations, where every run with metrics on (784–852) beat every run with it off (503–539), and by about half with 1-slot reservations, where the ranges overlap. On the M1 the 32-slot rows came out level. This is the effect the M1 section describes, larger here, and it wasn't profiled here either.
+
+The other `throughput` and `drain` rows moved by less than 6% between the two, except Batch 16384 (+6.3%, 14.44 → 15.34 Gelem/s, ranges not overlapping) and contention 8P (−8.6%, ranges 572–984 and 569–797 Melem/s). Both contention rows fell to about half in the third round on both sides (4P 129 and 139 Melem/s), so they are noisy here too. The `main` medians are within 3% of the tables above, except MPSC 2P (−4%) and contention (4P −7%, 8P −10%), so the tables stand.
+
 #### Stack vs Heap (`--features stack-ring --bench stack_vs_heap`)
 
 | Benchmark | Heap | Stack | Stack ÷ Heap | Old method (heap / stack) |
