@@ -426,33 +426,11 @@ Benchmarks comparing allocator strategies are in [crates/ringmpsc/benches/alloca
 cargo bench -p ringmpsc-rs --bench allocator
 ```
 
-## Formal Verification (Quint Model)
+## Formal Verification
 
-The allocator invariants are formally verified in the Quint specification [crates/ringmpsc/tla/RingSPSC.qnt](../crates/ringmpsc/tla/RingSPSC.qnt). The model tracks allocator-related state alongside the lock-free protocol.
+The allocator invariants are properties of each allocator, not of the ring protocol, so they are checked in Rust: INV-ALLOC-01 by [allocator_tests.rs](../crates/ringmpsc/tests/allocator_tests.rs) and a `debug_assert!` in `AlignedAllocator::allocate()`, INV-ALLOC-02 by a compile-time `size_of` assertion, and INV-MEM-04 is the `unsafe trait` contract an implementor promises.
 
-### Modeled Invariants
-
-| Spec Invariant | Quint Element | Description |
-|---|---|---|
-| **INV-MEM-04** | `allocatorCapacityCorrect` | `buffer_capacity == CAPACITY` — allocator provides exactly the expected number of slots |
-| **INV-ALLOC-01** | `alignmentGuarantee` | `buffer_aligned == true` — buffer pointer alignment (structural in Rust, modeled as flag) |
-| **INV-ALLOC-02** | `zeroOverheadDefault` | `allocator_zst == true` — HeapAllocator is ZST (structural in Rust, modeled as flag) |
-| **INV-INIT-01** | `initializedRange` | `initialized == { (hd+k) % CAPACITY : k ∈ 0..count-1 }` — slot initialization tracked via set, bridging allocator and protocol domains |
-| **INV-NUMA-01** | `numaPlacementValid` | Memory placed on requested NUMA node (runtime on Linux, modeled as flag) |
-| **INV-NUMA-02** | `numaFallbackSafe` | Non-Linux platforms fall back to HeapAllocator (compile-time `#[cfg]`, modeled as flag) |
-| **INV-NUMA-03** | `numaPolicyDeterministic` | RoundRobin counter deterministic per NumaAllocator instance (modeled as flag) |
-
-The model adds seven state variables (`buffer_capacity`, `initialized: Set[int]`, `buffer_aligned`, `allocator_zst`, `numa_placement_valid`, `numa_fallback_safe`, `numa_policy_deterministic`). The `initialized` set is the most interesting: `producerWrite` adds `tl % CAPACITY` to the set, and `consumerAdvance` removes `hd % CAPACITY`.
-
-The Quint spec includes 13 allocator-specific embedded tests (capacity stability, alignment, ZST, slot initialization/uninitialization, wrap-around, NUMA flags). Run them with:
-
-```bash
-cd crates/ringmpsc/tla
-quint test RingSPSC.qnt --main=RingSPSC
-quint verify RingSPSC.qnt --main=RingSPSC --invariant=safetyInvariant --backend=tlc
-```
-
-The Rust MBT driver ([quint_mbt.rs](../crates/ringmpsc/tests/quint_mbt.rs)) tracks all allocator state fields and compares them against the Quint spec at every step via `quint-connect`. For the full MBT architecture and commands, see [FORMAL_VERIFICATION_WORKFLOW.md §3](../docs/FORMAL_VERIFICATION_WORKFLOW.md#3-model-based-testing-mbt).
+The Quint model ([RingSPSC.qnt](../crates/ringmpsc/tla/RingSPSC.qnt)) used to carry them as boolean flags that were set at the start and never changed, so it checked nothing about them; #63 removed the flags. What the model does check that touches the buffer is INV-INIT-01: `initializedRange` says a slot holds a live item exactly when its sequence number is in `[hd, tl + written)`.
 
 ## Code Map
 
@@ -465,8 +443,6 @@ The Rust MBT driver ([quint_mbt.rs](../crates/ringmpsc/tests/quint_mbt.rs)) trac
 | [crates/ringmpsc/src/invariants.rs](../crates/ringmpsc/src/invariants.rs) | `debug_assert_aligned!`, `static_assert_zst!` macros |
 | [crates/ringmpsc/src/lib.rs](../crates/ringmpsc/src/lib.rs) | Public exports: `AlignedAllocator`, `BufferAllocator`, `HeapAllocator`, `StdAllocator`, `NumaAllocator`, `NumaPolicy` |
 | [crates/ringmpsc/spec.md](../crates/ringmpsc/spec.md) | INV-MEM-04, INV-ALLOC-01, INV-ALLOC-02, INV-NUMA-01/02/03 specifications |
-| [crates/ringmpsc/tla/RingSPSC.qnt](../crates/ringmpsc/tla/RingSPSC.qnt) | Quint formal spec — allocator invariants, `initialized` set, model checking |
-| [crates/ringmpsc/tests/quint_mbt.rs](../crates/ringmpsc/tests/quint_mbt.rs) | Quint model-based testing driver — allocator state tracking via `quint-connect` |
 | [crates/ringmpsc/tests/allocator_tests.rs](../crates/ringmpsc/tests/allocator_tests.rs) | 22 allocator tests |
 | [crates/ringmpsc/tests/numa_tests.rs](../crates/ringmpsc/tests/numa_tests.rs) | 13 NUMA allocator tests |
 | [crates/ringmpsc/benches/allocator.rs](../crates/ringmpsc/benches/allocator.rs) | Criterion benchmarks (single-thread, SPSC, MPSC) |

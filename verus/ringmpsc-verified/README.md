@@ -27,13 +27,15 @@ This is the Verus counterpart of `crates/ringmpsc/tla/RingSPSC.qnt`. Quint model
 
 | Quint action | Transition | Code |
 |---|---|---|
-| `producerReserveFast` | `reserve(n)` | `reserve_shared`, guarded by `cached_head` |
-| `producerRefreshCache` | `refresh_head` | slow path: `head.load(Acquire)` |
-| `producerWrite` | `commit(k)`, `abandon` | `commit_internal` (`commit`, `try_commit_n`, `commit_up_to`); a dropped `Reservation` |
-| `consumerReadFast` | `read_cached(end)` | `readable` fast path |
-| `consumerRefreshCache` | `refresh_tail` | slow path: `tail.load(Acquire)` |
-| (none) | `read_fresh(end)` | `consume_batch*` / `consume_up_to*`, which load `tail` directly |
-| `consumerAdvance` | `advance(k)` | `head.store(Release)`, `advance` |
+| `producerReserve(n, partial)`, fast path | `reserve(n)` | `reserve_shared`, guarded by `cached_head` |
+| `producerReserve(n, partial)`, slow path | `refresh_head` | slow path: `head.load(Acquire)` |
+| `producerWrite`, `producerCommit` | `commit(k)`, `abandon` | `Reservation::push`, `commit_internal` (`commit`, `try_commit_n`, `commit_up_to`); a dropped `Reservation` |
+| `consumerRecv(k)`, cache shows items | `read_cached(end)` | `readable` fast path |
+| `consumerRecv(k)`, cache shows none | `refresh_tail` | slow path: `tail.load(Acquire)` |
+| `consumerDrain(max)` | `read_fresh(end)` | `consume_batch*` / `consume_up_to*`, which load `tail` directly |
+| `consumerRecv`, `consumerDrain` | `advance(k)` | `head.store(Release)`, `advance` |
+
+Quint's `close` and partial reservations have no counterpart here.
 
 **Invariants**, all proven inductive:
 
@@ -220,7 +222,7 @@ The proofs cover the verified ring; they don't say it *behaves like* the product
 
 | Test | What it does |
 |---|---|
-| `tests/mbt.rs` | replays the **same Quint traces** as the production `quint_mbt.rs` (`RingSPSC.qnt`, same seeds) against the verified `spsc` halves, and compares state at every step. It also checks values, not just counts: each `pop` must return the next item pushed. |
+| `tests/mbt.rs` | replays the **same Quint traces** as the production `quint_mbt.rs` (`RingSPSC.qnt`, same seeds and steps) against the verified `spsc` halves, and compares state at every step. The verified ring has no `close`, no partial reservation and no buffer-end cut, so it checks that a reserve grants the spec's length (or nothing when the spec's does), that a commit publishes what was written, and that each `pop` returns the next item pushed. |
 | `tests/differential.rs` | random operation sequences (`push`, batches with partial commits, abandon, `consume_up_to`, `readable`+`get`+`advance`, `recv`) applied to the **production `Ring`, the verified ring and a `VecDeque` model** at once. All three must agree after every step. Where production's contiguous slices legitimately differ, its result drives the verified ring in lockstep. |
 
 **Differential testing found two behavioral differences in the verified ring.** Neither is a safety issue: the proofs promise items in order, never "everything published." Both were fixed so the verified ring now behaves like production.

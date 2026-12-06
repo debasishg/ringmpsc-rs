@@ -17,7 +17,7 @@ flowchart TB
 
     subgraph BRIDGE["2 · Bridge: does the code follow the design?"]
         direction LR
-        MBT["<b>quint-connect</b> · quint_mbt.rs<br/>replays spec traces on Ring"]
+        MBT["<b>quint-connect</b> · quint_mbt.rs<br/>replays spec traces on a<br/>one-producer Channel's Ring"]
         PT["<b>proptest</b> · property_tests.rs<br/>spec invariants, random inputs"]
         VA["<b>Verus</b> · arith.rs<br/>same bodies as ring.rs<br/>proven for every input"]
         LN["<b>Lean 4</b> · ringlean<br/>window.rs via Charon + Aeneas<br/>proven for every input"]
@@ -58,12 +58,12 @@ Solid arrows mean the tool checks that artifact directly. Dashed arrows mean the
 |---|---|---|---|---|
 | **Quint**, `quint run` | Does a random walk of the protocol ever break an invariant? | `RingSPSC.qnt` | the model | evidence |
 | **Quint** + TLC / Apalache | Does *any* reachable state break it? | `RingSPSC.qnt` | the model, `CAPACITY = 4`, `MAX_ITEMS = 8` | proof, for that bound |
-| **Quint** liveness | If the consumer keeps running, does every item get consumed? | `RingSPSCLiveness.qnt` | the model, bounded | proof, for that bound |
+| **Quint** liveness | If the consumer keeps running, does every item get consumed, and does a producer waiting on a stale cache get space? | `RingSPSCLiveness.qnt` | the model, bounded | proof, for that bound |
 | **Verus** protocol | Are the invariants inductive, so they hold for every capacity and history? | `protocol.rs` | the model, unbounded | proof |
 | **Verus** arithmetic | Are masking, `len`, `space` and `contiguous` right for every input? | `arith.rs` (same bodies as `ring.rs`) | a copy of the code, unbounded | proof |
 | **Lean 4** (`crates/ringmpsc/lean/`) | Is the index and window arithmetic that `Ring` and `StackRing` hand to their `unsafe` code right, and panic-free, for every input? | `window.rs`, translated to Lean by Charon + Aeneas (no hand-written model) | the production arithmetic, unbounded; protocol premises (INV-SEQ-01/03/04, INV-MEM-02) assumed | proof |
 | **Verus** exec rings | Is a ring with the production design memory-safe and a correct FIFO for every input, and for every interleaving of a producer and a consumer thread? | `verus/.../ring.rs` (single-threaded), `spsc.rs` (two threads, SeqCst atomics, batches) and `channel.rs` (MPSC: registration and the consumer claim), on `slots.rs` | verified rings and channel, not the production ones | proof |
-| **quint-connect** | Does the real `Ring` do what the spec says, step by step? | spec traces replayed on `Ring<T>` | the real code | evidence |
+| **quint-connect** | Does the real `Ring` do what the spec says, step by step? | spec traces replayed on a one-producer `Channel<u64>`, i.e. one real `Ring` | the real code | evidence |
 | **proptest** | Do the spec's invariants hold on random operation sequences? | `Ring<T>`, `StackRing` | the real code | evidence |
 | **borrow checker** | Can two producers, or two consumers, reach one ring at once? | the public API's signatures | the real code, all programs | proof, of exclusivity only |
 | **compile_fail doctests** | Does each exclusivity rule stay enforced? | programs that must not compile | the real API | regression guard |
@@ -98,13 +98,14 @@ Solid arrows mean the tool checks that artifact directly. Dashed arrows mean the
 
 ## Quint and Verus: the overlap
 
-Both model the same SPSC protocol. They share the four cursors (`hd`/`head`, `tl`/`tail`, both caches), have one-to-one actions, guard the producer by `cached_head`, and carry the same safety invariants: bounded count, head never passes tail, and both caches lag. That is the only layer where they overlap, and there Verus is strictly stronger: it proves for every capacity what Quint checks at `CAPACITY = 4`.
+Both model the same SPSC protocol. They share the four cursors (`hd`/`head`, `tl`/`tail`, both caches) and the reserve / write / commit split, guard the producer by `cached_head`, and carry the same safety invariants: bounded count, head never passes tail, and both caches lag. That is the only layer where they overlap, and there Verus is strictly stronger: it proves for every capacity what Quint checks at `CAPACITY = 4`.
 
 | Only Quint | Only Verus |
 |---|---|
 | Liveness (`RingSPSCLiveness.qnt`) | The real `u64` arithmetic, with its wrap-around (`arith.rs`) |
-| Conformance of the real code: `quint-connect` replays its traces on `Ring` | Batches, partial commits, abandoned reservations |
+| Conformance of the real code: `quint-connect` replays its traces on `Ring` | Abandoned reservations |
 | Fast, readable counterexample traces from `quint run` | Slot disjointness and distinctness as proven properties |
+| `close`, partial reservations, and windows that stop at the end of the buffer | |
 
 Both models are maintained by hand, so they can drift. When they disagree on safety, the Verus proof is the authority.
 
@@ -141,7 +142,7 @@ flowchart LR
 | #17 | `readable()` returns unwritten slots after `consume_batch*` | **Verus**: the protocol needs `head < cached_tail` | Miri | Miri regression tests, a mixed-API property test against a FIFO model, and `arith::readable_avail` (the old logic fails its proof) |
 | #32 | `Reservation::commit` publishes slots the caller never wrote (heap ring, safe code) | **Verus**: the batch protocol's `produce_end` needs an initialized token per published slot | Miri | `Reservation` counts writes and commits only that prefix (the verified design); Miri regression tests; a doctest that commit-without-write publishes nothing; a `compile_fail` doctest that the raw slots aren't reachable |
 
-Every bug that reached code so far was UB that only Miri could *confirm*. But most were *found* by asking what the type system or the model would need to hold. #17 is the clearest case: no test reached it, the Quint model can't express it, and it surfaced only because the Verus proof wouldn't go through without an assumption the code didn't make. Once it was known, a property test that mixes the consumer APIs against a FIFO model found it in its first cases. That test is the guard now.
+Every bug that reached code so far was UB that only Miri could *confirm*. But most were *found* by asking what the type system or the model would need to hold. #17 is the clearest case: no test reached it, the Quint model of the time couldn't express it (it can since #63), and it surfaced only because the Verus proof wouldn't go through without an assumption the code didn't make. Once it was known, a property test that mixes the consumer APIs against a FIFO model found it in its first cases. That test is the guard now.
 
 ## Running each layer
 
@@ -149,7 +150,7 @@ Every bug that reached code so far was UB that only Miri could *confirm*. But mo
 |---|---|
 | Quint simulation | `quint run crates/ringmpsc/tla/RingSPSC.qnt --main=RingSPSC --invariant=safetyInvariant` |
 | Quint exhaustive | `quint verify crates/ringmpsc/tla/RingSPSC.qnt --main=RingSPSC --invariant=safetyInvariant --backend=tlc` |
-| Quint liveness | `quint verify crates/ringmpsc/tla/RingSPSCLiveness.qnt --main=RingSPSCLiveness --temporal=eventuallyConsumed --backend=tlc` |
+| Quint liveness | `quint verify crates/ringmpsc/tla/RingSPSCLiveness.qnt --main=RingSPSCLiveness --temporal=eventuallyConsumed --backend=tlc` (and `--temporal=producerProgress`) |
 | Model-based testing | `cargo test -p ringmpsc-rs --test quint_mbt --features quint-mbt --release` |
 | proptest, stress, unit, doctests | `cargo test --workspace --release` |
 | Miri | `cargo +nightly miri test -p ringmpsc-rs --features stack-ring --test miri_tests` (also `miri_overlap_test`, `miri_double_consumer_test` and `miri_stack_overlap_test`, which need `MIRIFLAGS="-Zmiri-preemption-rate=0.1"`; for Tree Borrows add `-Zmiri-tree-borrows` to the same `MIRIFLAGS`) |

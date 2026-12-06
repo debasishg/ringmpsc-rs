@@ -1,38 +1,49 @@
-// Quint Formal Specification for SPSC Ring Buffer
-// Translated from RingSPSC.tla
+// Quint specification of the SPSC ring: one producer, one consumer, one
+// `Ring` / `StackRing` (#63).
 //
-// This module models the lock-free single-producer single-consumer ring buffer
-// implemented in ringmpsc-rs. It verifies the core invariants from spec.md:
+// The model follows the Rust code's steps, so each action is one step the
+// code takes and each guard is what the code checks:
 //
-//   - INV-SEQ-01:   Bounded Count (0 ≤ tl - hd ≤ Capacity)
-//   - INV-SEQ-02:   Monotonic Progress (hd/tl only increase)
-//   - INV-ORD-03:   Happens-Before Chain (hd ≤ tl)
-//   - INV-SW-01:    Producer-Owned Fields (tl, cached_head)
-//   - INV-SW-02:    Consumer-Owned Fields (hd, cached_tail)
-//   - INV-MEM-04:   Allocator Safety Contract (buffer_capacity == CAPACITY)
-//   - INV-ALLOC-01: Alignment Guarantee (modeled as buffer_aligned flag)
-//   - INV-ALLOC-02: Zero Overhead Default (modeled as allocator_zst flag)
-//   - INV-INIT-01:  Initialized Range (tracked via initialized slot set)
-//   - INV-NUMA-01:  Memory Placement (modeled as numa_placement_valid flag)
-//   - INV-NUMA-02:  Fallback Safety (modeled as numa_fallback_safe flag)
-//   - INV-NUMA-03:  Policy Determinism (modeled as numa_policy_deterministic flag)
+//   - The producer reserves a window (`reserve` / the crate-internal
+//     `reserve_up_to`), writes slots into it one at a time, and commits what
+//     it wrote. A reservation may hold fewer slots than asked for: it stops
+//     at the end of the buffer (`write_window`), and a partial reservation
+//     takes what is free. Space is checked against `cached_head` first; only
+//     when that says "not enough" does the producer reload `head` (the slow
+//     path).
+//   - The consumer reads two ways. `recv` (`readable` + `advance`) reads by
+//     `cached_tail`, which it refreshes only when that shows the ring empty.
+//     `consume_batch` / `consume_up_to` load `tail` directly and leave
+//     `cached_tail` alone, so it can fall behind `head` (the state behind
+//     #17).
+//   - `close` stops new reservations; a reservation already made may still
+//     commit.
+//
+// Each step reads at most one variable the other side writes (`hd` for the
+// producer's slow path, `tl` for the consumer), as the code does with one
+// atomic load, so interleaving whole steps is faithful.
+//
+// Invariants (spec.md IDs):
+//   - INV-SEQ-01  boundedCount, reservationDisjoint
+//   - INV-ORD-03  happensBefore
+//   - INV-SEQ-04  cachesLag, cacheBound
+//   - INV-INIT-01 initializedRange
+//   - INV-RES-01  reservationContiguous, writtenWithinReservation
+//   - INV-CH-04   closedNoNewReservations (the ring's part: no reservation
+//                 after close)
+//   plus noDeadlock. All are conjuncts of safetyInvariant.
+//
+// Not modelled: u64 wrap. The model uses unbounded `int`; the code assumes
+// no sequence passes u64::MAX (INV-SEQ-03), and the index arithmetic is
+// proved in Lean (`window.rs`). Several producers, the registry and the
+// WakeFlag handshake are #63's second module.
 //
 // Run with:
-//   quint run RingSPSC.qnt --main=RingSPSC --max-steps=100
-//   quint run RingSPSC.qnt --main=RingSPSC --invariant=safetyInvariant   (simulation + invariant checking)
-//   quint test RingSPSC.qnt --main=RingSPSC                             (run embedded tests)
-//   quint verify RingSPSC.qnt --main=RingSPSC --invariant=safetyInvariant --backend=tlc  (exhaustive model checking)
+//   quint test RingSPSC.qnt --main=RingSPSC
+//   quint run RingSPSC.qnt --main=RingSPSC --invariant=safetyInvariant
+//   quint verify RingSPSC.qnt --main=RingSPSC --invariant=safetyInvariant --backend=tlc
 //
-// Liveness (temporal) properties live in RingSPSCLiveness.qnt, which imports
-// this module. Check them with (requires Quint >= 0.32.0):
-//   quint verify RingSPSCLiveness.qnt --main=RingSPSCLiveness --temporal=eventuallyConsumed --backend=tlc
-//
-// Since Quint 0.31.0 the Rust backend is the default for `quint run` and `quint test`,
-// giving ~10× faster simulation than the TypeScript backend. TLC is now available as an
-// alternative backend for `quint verify` via `--backend=tlc`, enabling exhaustive model
-// checking directly from this .qnt file. Since Quint 0.32.0 the `leadsTo` temporal
-// operator (TLA+ `~>`) is supported, so the former RingSPSC.tla/.cfg pair is retired:
-// this file and RingSPSCLiveness.qnt are the single source of truth for the protocol.
+// Liveness properties are in RingSPSCLiveness.qnt.
 //
 // Note: `head`/`tail` are Quint built-in names (list ops), so we use `hd`/`tl`.
 // Note: embedded test runs carry a `Test` suffix because `quint test`'s default
@@ -42,627 +53,527 @@ module RingSPSC {
     // =========================================================================
     // CONSTANTS
     // =========================================================================
-    
-    /// Ring buffer capacity (power of 2 in Rust impl, any positive here)
+
+    /// Ring capacity (a power of two in the code).
     val CAPACITY = 4
-    
-    /// Maximum items to produce (bounds state space for model checking)
+
+    /// Items the producer writes in all; bounds the state space.
     val MAX_ITEMS = 8
 
     // =========================================================================
-    // STATE VARIABLES  
+    // STATE
     // =========================================================================
-    
-    /// Consumer's read position (only consumer writes) - INV-SW-02
+
+    /// Consumer's position (`head`; only the consumer writes it, INV-SW-02).
     var hd: int
-    
-    /// Producer's write position (only producer writes) - INV-SW-01
+
+    /// Producer's published position (`tail`; only the producer writes it,
+    /// INV-SW-01).
     var tl: int
-    
-    /// Producer's cached view of hd (optimization modeling)
+
+    /// Producer's cached `head`.
     var cached_head: int
-    
-    /// Consumer's cached view of tl (optimization modeling)
+
+    /// Consumer's cached `tail`.
     var cached_tail: int
-    
-    /// Total items produced (for termination bound)
+
+    /// Length of the producer's outstanding reservation, 0 if none. Its
+    /// window is `[tl, tl + reserved)`.
+    var reserved: int
+
+    /// Slots written into the reservation so far: `[tl, tl + written)`.
+    var written: int
+
+    /// Items written in all (the model's bound).
     var items_produced: int
-    
-    /// Buffer capacity as returned by the allocator (INV-MEM-04)
-    /// In a correct system this always equals CAPACITY.
-    var buffer_capacity: int
-    
-    /// Set of buffer indices currently holding initialized data (INV-INIT-01)
-    /// Tracks which slots in [0, CAPACITY) contain valid T values.
+
+    /// Buffer indices holding a live item (INV-INIT-01).
     var initialized: Set[int]
-    
-    /// Whether the buffer is aligned (INV-ALLOC-01, structural in Rust)
-    /// Modeled as a boolean flag set at construction.
-    var buffer_aligned: bool
-    
-    /// Whether the allocator is a ZST (INV-ALLOC-02, structural in Rust)
-    /// Modeled as a boolean flag set at construction.
-    var allocator_zst: bool
 
-    /// Whether NUMA memory placement is valid (INV-NUMA-01, runtime on Linux)
-    /// On Linux: mbind places pages on the requested node.
-    /// Modeled as a boolean flag set at construction.
-    var numa_placement_valid: bool
+    /// The ring's `closed` flag.
+    var closed: bool
 
-    /// Whether NUMA fallback is safe (INV-NUMA-02, compile-time #[cfg])
-    /// Non-Linux platforms fall back to HeapAllocator — no panic, no data loss.
-    /// Modeled as a boolean flag set at construction.
-    var numa_fallback_safe: bool
-
-    /// Whether NUMA policy is deterministic (INV-NUMA-03)
-    /// RoundRobin counter shared via Arc<AtomicU16> across clones.
-    /// Modeled as a boolean flag set at construction.
-    var numa_policy_deterministic: bool
+    /// `tl + reserved` when the ring was closed: the most the producer may
+    /// still publish. Meaningless while open.
+    var close_bound: int
 
     // =========================================================================
-    // PURE FUNCTIONS
+    // PURE FUNCTIONS (each mirrors one in `window.rs`)
     // =========================================================================
-    
-    /// Current number of items in ring
-    pure def count(t: int, h: int): int = t - h
-    
-    /// Check if producer has space (fast path using cached_head)
-    pure def producerHasSpace(t: int, ch: int): bool = (t - ch) < CAPACITY
-    
-    /// Check if consumer has items (fast path using cached_tail)
-    pure def consumerHasItems(ct: int, h: int): bool = ct > h
+
+    pure def min(a: int, b: int): int = if (a < b) a else b
+
+    /// Buffer indices of the sequence numbers `[lo, hi)`.
+    pure def slotsOf(lo: int, hi: int): Set[int] =
+        lo.to(hi - 1).map(s => s % CAPACITY)
+
+    /// `free_space(tail, head, cap)`.
+    pure def freeSpace(t: int, h: int): int = CAPACITY - (t - h)
+
+    /// Length from `write_window(tail, n, cap)`: stops at the buffer's end.
+    pure def writeWindowLen(t: int, n: int): int = min(n, CAPACITY - t % CAPACITY)
+
+    /// Length from `read_window(head, tail, cap)`: none when `t <= h`
+    /// (compare, don't subtract: #17), else up to the buffer's end.
+    pure def readWindowLen(h: int, t: int): int =
+        if (t <= h) 0 else min(t - h, CAPACITY - h % CAPACITY)
+
+    /// What `reserve_impl(n, partial)` does on an open ring: the producer's
+    /// `cached_head` afterwards, and the reservation's length (0 = `None`).
+    pure def reserveOutcome(t: int, ch: int, h: int, n: int, partial: bool): (int, int) = {
+        // A partial reservation never asks for more than the whole buffer.
+        val want = min(n, CAPACITY)
+        if (freeSpace(t, ch) >= want) {
+            // Fast path: the cached head shows enough space.
+            (ch, writeWindowLen(t, want))
+        } else {
+            // Slow path: reload head (Acquire) into the cache.
+            val space = freeSpace(t, h)
+            val take = if (space >= want) want else if (partial and space > 0) space else 0
+            (h, if (take > 0) writeWindowLen(t, take) else 0)
+        }
+    }
 
     // =========================================================================
-    // INVARIANTS - from spec.md
+    // INVARIANTS
     // =========================================================================
-    
-    /// INV-SEQ-01: Bounded Count
-    /// "0 ≤ (tl - hd) ≤ capacity"
-    val boundedCount: bool = 
-        tl >= hd and (tl - hd) <= CAPACITY
-    
-    /// INV-ORD-03: Happens-Before (consumer never reads ahead of producer)
+
+    /// INV-SEQ-01: `0 <= tl - hd <= CAPACITY`.
+    val boundedCount: bool = hd <= tl and tl - hd <= CAPACITY
+
+    /// INV-ORD-03: the consumer never passes the producer.
     val happensBefore: bool = hd <= tl
 
-    /// Cache soundness: each side's cached view of the other's cursor lags
-    /// the real value. Cursors only move forward, so a stale observation is
-    /// a lower bound. `cached_head <= hd` is what makes the producer's
-    /// fast-path space check (`producerHasSpace`) safe.
-    /// Matches `caches_lag` in verus/ringmpsc-verified/src/protocol.rs.
+    /// INV-SEQ-04 (lag): each cache is a lower bound of the real cursor.
+    /// `cached_tail` may trail `hd` (after a direct consume); only
+    /// `cached_tail <= tl` matters for the reads.
     val cachesLag: bool = cached_head <= hd and cached_tail <= tl
 
-    /// INV-SEQ-04 (bound): the producer never runs more than CAPACITY past
-    /// its cached view of head. With `cachesLag` this is the `hstale`/`hlag`
-    /// pair the Lean theorem `free_space_stale_conservative` assumes.
-    val cacheBound: bool = tl - cached_head <= CAPACITY
-    
-    /// INV-MEM-04: Allocator Safety Contract (requirement 1)
-    /// allocate(capacity) returns a buffer of exactly CAPACITY elements.
-    /// The allocator must provide the correct number of slots for the
-    /// ring's hot-path index calculations to be safe.
-    val allocatorCapacityCorrect: bool = buffer_capacity == CAPACITY
-    
-    /// INV-ALLOC-01: Alignment Guarantee
-    /// AlignedAllocator<ALIGN> produces buffer pointers aligned to ALIGN bytes.
-    /// In the abstract model this is a boolean flag set at construction;
-    /// the real check is a debug_assert in AlignedAllocator::allocate().
-    val alignmentGuarantee: bool = buffer_aligned
-    
-    /// INV-ALLOC-02: Zero Overhead Default
-    /// HeapAllocator is a zero-sized type, ensuring Ring<T> and
-    /// Ring<T, HeapAllocator> have identical layout and codegen.
-    /// Structural in Rust (compile-time const assertion); modeled as flag.
-    val zeroOverheadDefault: bool = allocator_zst
+    /// INV-SEQ-04 (bound): the producer's window, published and reserved,
+    /// never runs more than CAPACITY past its cached head. This is the
+    /// `hstale` premise of the Lean theorem `free_space_stale_conservative`.
+    val cacheBound: bool = tl + reserved - cached_head <= CAPACITY
 
-    /// INV-NUMA-01: Memory Placement
-    /// Ring buffer memory is placed on the requested NUMA node.
-    /// On Linux verified via /proc/self/numa_maps in debug builds.
-    val numaPlacementValid: bool = numa_placement_valid
+    /// INV-SEQ-01 for the reservation: the window `[tl, tl + reserved)` never
+    /// overlaps the consumer's items `[hd, tl)` (`reservation_disjoint`).
+    val reservationDisjoint: bool = tl + reserved - hd <= CAPACITY
 
-    /// INV-NUMA-02: Fallback Safety
-    /// Non-Linux platforms gracefully fall back to HeapAllocator.
-    val numaFallbackSafe: bool = numa_fallback_safe
+    /// INV-RES-01: a reservation is one contiguous run of the buffer.
+    val reservationContiguous: bool = reserved >= 0 and tl % CAPACITY + reserved <= CAPACITY
 
-    /// INV-NUMA-03: Policy Determinism
-    /// RoundRobin counter is deterministic per NumaAllocator instance.
-    val numaPolicyDeterministic: bool = numa_policy_deterministic
-    
-    /// INV-INIT-01: Initialized Range
-    /// buffer[i] is initialized ⟺ head ≤ sequence(i) < tail
-    /// The set of initialized buffer indices must correspond exactly to
-    /// the slots whose sequence numbers fall in [hd, tl).
-    val initializedRange: bool = {
-        val expected = 0.to(tl - hd - 1).map(k => (hd + k) % CAPACITY)
-        initialized == expected
+    /// INV-RES-01: writes stay inside the reservation.
+    val writtenWithinReservation: bool = 0 <= written and written <= reserved
+
+    /// INV-INIT-01: a slot holds a live item exactly when its sequence number
+    /// is published and not yet consumed, `[hd, tl)`, or written into the
+    /// reservation and not yet committed, `[tl, tl + written)`.
+    val initializedRange: bool = initialized == slotsOf(hd, tl + written)
+
+    /// INV-CH-04 (the ring's part): after `close`, the producer publishes at
+    /// most what it had reserved before the close.
+    val closedNoNewReservations: bool = closed implies tl + reserved <= close_bound
+
+    /// The run can go on: while the producer still owes items or the ring
+    /// still holds some, a step other than `close` changes the state.
+    /// Each case asks what that action would actually do, through the same
+    /// functions the actions use, so a reserve or a read that wrongly gives
+    /// nothing leaves a state where this fails. (`close` is left out: it is
+    /// possible on every open ring, so counting it would make this always
+    /// true.)
+    val noDeadlock: bool = {
+        val producerOwes = not(closed) and items_produced < MAX_ITEMS
+        val done = hd == tl and reserved == 0 and not(producerOwes)
+        // `producerReserveN` changes something for some request.
+        val reserveMoves = reserved == 0 and producerOwes and
+            1.to(CAPACITY + 1).exists(n => Bool.exists(partial =>
+                (partial or n <= CAPACITY) and
+                reserveOutcome(tl, cached_head, hd, n, partial) != (cached_head, 0)))
+        // `consumerRecvN` reads something or refreshes the cache.
+        val recvMoves = {
+            val ct = if (cached_tail <= hd) tl else cached_tail
+            ct != cached_tail or readWindowLen(hd, ct) > 0
+        }
+        or {
+            done,
+            written < reserved and items_produced < MAX_ITEMS,  // producerWrite
+            reserved > 0,                                        // producerCommit
+            reserveMoves,
+            recvMoves,
+            hd < tl,                                             // consumerDrain
+        }
     }
-    
-    /// Combined safety invariant (protocol + allocator + NUMA)
-    val safetyInvariant: bool = 
-        boundedCount 
-        and happensBefore 
-        and cachesLag
-        and cacheBound
-        and allocatorCapacityCorrect
-        and alignmentGuarantee
-        and zeroOverheadDefault
-        and initializedRange
-        and numaPlacementValid
-        and numaFallbackSafe
-        and numaPolicyDeterministic
+
+    val safetyInvariant: bool = and {
+        boundedCount,
+        happensBefore,
+        cachesLag,
+        cacheBound,
+        reservationDisjoint,
+        reservationContiguous,
+        writtenWithinReservation,
+        initializedRange,
+        closedNoNewReservations,
+        noDeadlock,
+    }
 
     // =========================================================================
     // INITIAL STATE
     // =========================================================================
-    
+
     action init = all {
         hd' = 0,
         tl' = 0,
         cached_head' = 0,
         cached_tail' = 0,
+        reserved' = 0,
+        written' = 0,
         items_produced' = 0,
-        buffer_capacity' = CAPACITY,
         initialized' = Set(),
-        buffer_aligned' = true,
-        allocator_zst' = true,
-        numa_placement_valid' = true,
-        numa_fallback_safe' = true,
-        numa_policy_deterministic' = true,
+        closed' = false,
+        close_bound' = 0,
     }
 
     // =========================================================================
-    // PRODUCER ACTIONS
+    // PRODUCER
     // =========================================================================
-    
-    /// ProducerReserveFast: Check cached_head for space (no state change)
-    /// Rust: ring.rs reserve() fast path
-    action producerReserveFast = all {
-        producerHasSpace(tl, cached_head),
+
+    /// `reserve(n)` (`partial = false`) or `reserve_up_to(n)` (`partial =
+    /// true`). One reservation at a time: `Reservation` borrows the ring.
+    /// On a closed ring it returns `None` before looking at space. A
+    /// non-partial `reserve(n)` with `n > CAPACITY` returns `None` at once
+    /// and changes nothing, so it isn't a step here.
+    action producerReserveN(n: int, partial: bool): bool = all {
+        reserved == 0,
         items_produced < MAX_ITEMS,
-        // No state change - reservation returned but not committed
-        hd' = hd,
-        tl' = tl,
-        cached_head' = cached_head,
-        cached_tail' = cached_tail,
-        items_produced' = items_produced,
-        buffer_capacity' = buffer_capacity,
-        initialized' = initialized,
-        buffer_aligned' = buffer_aligned,
-        allocator_zst' = allocator_zst,
-        numa_placement_valid' = numa_placement_valid,
-        numa_fallback_safe' = numa_fallback_safe,
-        numa_policy_deterministic' = numa_policy_deterministic,
-    }
-    
-    /// ProducerRefreshCache: Reload hd when cache is stale
-    /// Rust: ring.rs reserve() slow path - load head with Acquire
-    /// Models INV-ORD-01 Acquire semantics
-    action producerRefreshCache = all {
-        not(producerHasSpace(tl, cached_head)),  // Fast path failed
-        cached_head < hd,                         // Cache is stale
-        cached_head' = hd,                        // Refresh cache
-        // Unchanged
+        partial or n <= CAPACITY,
+        if (closed) all {
+            cached_head' = cached_head,
+            reserved' = 0,
+        } else {
+            val r = reserveOutcome(tl, cached_head, hd, n, partial)
+            all {
+                cached_head' = r._1,
+                reserved' = r._2,
+            }
+        },
         hd' = hd,
         tl' = tl,
         cached_tail' = cached_tail,
+        written' = written,
         items_produced' = items_produced,
-        buffer_capacity' = buffer_capacity,
         initialized' = initialized,
-        buffer_aligned' = buffer_aligned,
-        allocator_zst' = allocator_zst,
-        numa_placement_valid' = numa_placement_valid,
-        numa_fallback_safe' = numa_fallback_safe,
-        numa_policy_deterministic' = numa_policy_deterministic,
+        closed' = closed,
+        close_bound' = close_bound,
     }
-    
-    /// ProducerWrite: Commit item to ring
-    /// Rust: ring.rs commit_internal() - store tail with Release
-    /// Models INV-ORD-01 Release semantics (publishes writes)
-    /// Also models INV-INIT-01: marks the written slot as initialized.
-    ///
-    /// Guarded by `cached_head`, not `hd`: the producer never reads `head` on
-    /// the fast path, only its cache, and refreshes the cache (via
-    /// producerRefreshCache) when that says the ring is full. `cachesLag`
-    /// makes this conservative: space by `cached_head` is never more than
-    /// space by `hd`. Matches the Verus `reserve` transition.
+
+    action producerReserve = {
+        nondet n = 1.to(CAPACITY + 1).oneOf()
+        nondet partial = Bool.oneOf()
+        producerReserveN(n, partial)
+    }
+
+    /// `Reservation::push`: writes the next slot of the window.
     action producerWrite = all {
-        producerHasSpace(tl, cached_head),        // What the producer knows
-        items_produced < MAX_ITEMS,                 // Bound for model checking
-        tl' = tl + 1,                              // Release store
+        written < reserved,
+        items_produced < MAX_ITEMS,
+        written' = written + 1,
         items_produced' = items_produced + 1,
-        initialized' = initialized.union(Set(tl % CAPACITY)),  // INV-INIT-01: slot becomes initialized
-        // Unchanged
+        initialized' = initialized.union(Set((tl + written) % CAPACITY)),
+        hd' = hd,
+        tl' = tl,
+        cached_head' = cached_head,
+        cached_tail' = cached_tail,
+        reserved' = reserved,
+        closed' = closed,
+        close_bound' = close_bound,
+    }
+
+    /// `Reservation::commit`: publishes the slots written (possibly none)
+    /// with one Release store of `tail` (INV-ORD-01). It doesn't check
+    /// `closed`: a reservation made before a close may still commit.
+    action producerCommit = all {
+        reserved > 0,
+        tl' = tl + written,
+        reserved' = 0,
+        written' = 0,
         hd' = hd,
         cached_head' = cached_head,
         cached_tail' = cached_tail,
-        buffer_capacity' = buffer_capacity,
-        buffer_aligned' = buffer_aligned,
-        allocator_zst' = allocator_zst,
-        numa_placement_valid' = numa_placement_valid,
-        numa_fallback_safe' = numa_fallback_safe,
-        numa_policy_deterministic' = numa_policy_deterministic,
+        items_produced' = items_produced,
+        initialized' = initialized,
+        closed' = closed,
+        close_bound' = close_bound,
+    }
+
+    /// `close()`, from any thread.
+    action close = all {
+        not(closed),
+        closed' = true,
+        close_bound' = tl + reserved,
+        hd' = hd,
+        tl' = tl,
+        cached_head' = cached_head,
+        cached_tail' = cached_tail,
+        reserved' = reserved,
+        written' = written,
+        items_produced' = items_produced,
+        initialized' = initialized,
     }
 
     // =========================================================================
-    // CONSUMER ACTIONS
+    // CONSUMER
     // =========================================================================
-    
-    /// ConsumerReadFast: Check cached_tail for items (no state change)
-    /// Rust: ring.rs consume_batch() fast path
-    action consumerReadFast = all {
-        consumerHasItems(cached_tail, hd),
-        // No state change - just checking
-        hd' = hd,
+
+    /// `recv(out)` with `out.len() == k`: `readable()`, then `advance` past
+    /// what was copied. `readable()` reads by `cached_tail`; only when that
+    /// shows nothing past `head` does it reload `tail` (Acquire, INV-ORD-02)
+    /// into the cache, in the same call. It then reads up to `k` items of the
+    /// window the cache shows, never past the end of the buffer, and
+    /// publishes `head` (Release, INV-ORD-02). It may read nothing.
+    action consumerRecvN(k: int): bool = {
+        val ct = if (cached_tail <= hd) tl else cached_tail
+        val n = min(k, readWindowLen(hd, ct))
+        all {
+            1 <= k,
+            cached_tail' = ct,
+            hd' = hd + n,
+            initialized' = initialized.exclude(slotsOf(hd, hd + n)),
+            tl' = tl,
+            cached_head' = cached_head,
+            reserved' = reserved,
+            written' = written,
+            items_produced' = items_produced,
+            closed' = closed,
+            close_bound' = close_bound,
+        }
+    }
+
+    action consumerRecv = {
+        nondet k = 1.to(CAPACITY).oneOf()
+        consumerRecvN(k)
+    }
+
+    /// `consume_up_to(max)` (and `consume_batch`, `max = CAPACITY`): loads
+    /// `tail` (Acquire), drains `min(tl - hd, max)` items, publishes `head`.
+    /// Leaves `cached_tail` alone, so it may now trail `hd`.
+    action consumerDrainN(max: int): bool = all {
+        hd < tl,
+        val k = min(tl - hd, max)
+        all {
+            hd' = hd + k,
+            initialized' = initialized.exclude(slotsOf(hd, hd + k)),
+        },
         tl' = tl,
         cached_head' = cached_head,
         cached_tail' = cached_tail,
+        reserved' = reserved,
+        written' = written,
         items_produced' = items_produced,
-        buffer_capacity' = buffer_capacity,
-        initialized' = initialized,
-        buffer_aligned' = buffer_aligned,
-        allocator_zst' = allocator_zst,
-        numa_placement_valid' = numa_placement_valid,
-        numa_fallback_safe' = numa_fallback_safe,
-        numa_policy_deterministic' = numa_policy_deterministic,
+        closed' = closed,
+        close_bound' = close_bound,
     }
-    
-    /// ConsumerRefreshCache: Reload tl when cache is stale
-    /// Rust: ring.rs consume_batch() slow path - load tail with Acquire
-    /// Models INV-ORD-02 Acquire semantics (synchronizes with producer's Release)
-    action consumerRefreshCache = all {
-        not(consumerHasItems(cached_tail, hd)),     // Fast path failed
-        cached_tail < tl,                            // Cache is stale
-        cached_tail' = tl,                           // Refresh cache
-        // Unchanged
-        hd' = hd,
-        tl' = tl,
-        cached_head' = cached_head,
-        items_produced' = items_produced,
-        buffer_capacity' = buffer_capacity,
-        initialized' = initialized,
-        buffer_aligned' = buffer_aligned,
-        allocator_zst' = allocator_zst,
-        numa_placement_valid' = numa_placement_valid,
-        numa_fallback_safe' = numa_fallback_safe,
-        numa_policy_deterministic' = numa_policy_deterministic,
-    }
-    
-    /// ConsumerAdvance: Consume item from ring
-    /// Rust: ring.rs advance() / end of consume_batch()
-    /// Models INV-ORD-02 Release semantics on head
-    /// Also models INV-INIT-01: marks the consumed slot as uninitialized.
-    action consumerAdvance = all {
-        hd < tl,                                    // Items available
-        hd' = hd + 1,                               // Release store
-        initialized' = initialized.exclude(Set(hd % CAPACITY)),  // INV-INIT-01: slot becomes uninitialized
-        // Unchanged
-        tl' = tl,
-        cached_head' = cached_head,
-        cached_tail' = cached_tail,
-        items_produced' = items_produced,
-        buffer_capacity' = buffer_capacity,
-        buffer_aligned' = buffer_aligned,
-        allocator_zst' = allocator_zst,
-        numa_placement_valid' = numa_placement_valid,
-        numa_fallback_safe' = numa_fallback_safe,
-        numa_policy_deterministic' = numa_policy_deterministic,
+
+    action consumerDrain = {
+        nondet max = 1.to(CAPACITY).oneOf()
+        consumerDrainN(max)
     }
 
     // =========================================================================
     // SPECIFICATION
     // =========================================================================
-    
-    /// All possible next states
+
     action step = any {
-        producerReserveFast,
-        producerRefreshCache,
+        producerReserve,
         producerWrite,
-        consumerReadFast,
-        consumerRefreshCache,
-        consumerAdvance,
+        producerCommit,
+        close,
+        consumerRecv,
+        consumerDrain,
     }
 
-    // =========================================================================
-    // TEMPORAL PROPERTIES
-    // =========================================================================
-    
-    /// No deadlock: some action is always enabled (or system terminated)
-    val noDeadlock: bool = or {
-        items_produced < MAX_ITEMS,              // Producer can still write
-        hd < tl,                                  // Consumer can still read
-        items_produced == MAX_ITEMS and hd == tl,  // Terminated normally
+    /// `close`, but only once the producer has written half its items.
+    action closeLate = all {
+        items_produced >= MAX_ITEMS / 2,
+        close,
+    }
+
+    /// For the MBT traces only: `step` with `closeLate` for `close`. A random
+    /// trace picks `close` early otherwise, and spends the rest of its steps
+    /// on a closed ring. Model checking uses `step`, which closes anywhere.
+    action stepLateClose = any {
+        producerReserve,
+        producerWrite,
+        producerCommit,
+        closeLate,
+        consumerRecv,
+        consumerDrain,
     }
 
     // =========================================================================
     // TESTS (for quint test)
     // =========================================================================
 
-    /// Stutter step: no state change (used in assertion-only test steps)
     action stutter = all {
         hd' = hd,
         tl' = tl,
         cached_head' = cached_head,
         cached_tail' = cached_tail,
+        reserved' = reserved,
+        written' = written,
         items_produced' = items_produced,
-        buffer_capacity' = buffer_capacity,
         initialized' = initialized,
-        buffer_aligned' = buffer_aligned,
-        allocator_zst' = allocator_zst,
-        numa_placement_valid' = numa_placement_valid,
-        numa_fallback_safe' = numa_fallback_safe,
-        numa_policy_deterministic' = numa_policy_deterministic,
+        closed' = closed,
+        close_bound' = close_bound,
     }
-    
-    /// Test: Initial state satisfies invariants
-    run initSatisfiesInvariantTest = {
-        init.then(all {
+
+    /// Writes and commits `k` items in one reservation of `k` (k <= free, no wrap).
+    run sendTest = {
+        init
+        .then(producerReserveN(3, false))
+        .then(producerWrite).then(producerWrite).then(producerWrite)
+        .then(producerCommit)
+        .then(all {
+            assert(tl == 3),
+            assert(initialized == Set(0, 1, 2)),
             assert(safetyInvariant),
-            assert(boundedCount),
-            assert(happensBefore),
-            assert(allocatorCapacityCorrect),
-            assert(alignmentGuarantee),
-            assert(zeroOverheadDefault),
-            assert(initializedRange),
-            assert(initialized == Set()),
-            assert(numaPlacementValid),
-            assert(numaFallbackSafe),
-            assert(numaPolicyDeterministic),
-            stutter,
-        })
-    }
-    
-    /// Test: Producer write maintains bounded count
-    run producerWriteMaintainsBoundedCountTest = {
-        init
-        .then(producerWrite)
-        .then(all {
-            assert(boundedCount),
-            assert(tl == 1),
-            assert(items_produced == 1),
-            stutter,
-        })
-    }
-    
-    /// Test: Consumer advance maintains happens-before
-    run consumerAdvanceMaintainsHappensBeforeTest = {
-        init
-        .then(producerWrite)
-        .then(consumerAdvance)
-        .then(all {
-            assert(happensBefore),
-            assert(hd == 1),
-            assert(tl == 1),
-            stutter,
-        })
-    }
-    
-    /// Test: Fill ring to capacity
-    run fillToCapacityTest = {
-        init
-        .then(producerWrite)
-        .then(producerWrite)
-        .then(producerWrite)
-        .then(producerWrite)
-        .then(all {
-            assert(boundedCount),
-            assert(tl - hd == CAPACITY),
             stutter,
         })
     }
 
-    /// Test: Cache refresh scenario
-    run cacheRefreshScenarioTest = {
+    run initSatisfiesInvariantTest = init.then(all { assert(safetyInvariant), stutter })
+
+    /// A commit publishes only what was written.
+    run commitPublishesWrittenOnlyTest = {
         init
-        // Fill ring
+        .then(producerReserveN(3, false))
         .then(producerWrite)
-        .then(producerWrite)
-        .then(producerWrite)
-        .then(producerWrite)
-        // Consumer advances but producer cache is stale
-        .then(consumerAdvance)
-        .then(consumerAdvance)
-        // Producer's cached_head is still 0, actual hd is 2
-        // producerHasSpace(4, 0) = false, but producerHasSpace(4, 2) = true
-        .then(producerRefreshCache)
+        .then(all { assert(initializedRange), assert(initialized == Set(0)), stutter })
+        .then(producerCommit)
         .then(all {
-            assert(cached_head == 2),
-            assert(producerHasSpace(tl, cached_head)),
-            stutter,
-        })
-    }
-    
-    // =====================================================================
-    // ALLOCATOR INVARIANT TESTS (INV-MEM-04, INV-ALLOC-01/02, INV-INIT-01)
-    // =====================================================================
-    
-    /// Test: INV-MEM-04 — allocator capacity matches ring capacity at init
-    run allocatorCapacityAtInitTest = {
-        init.then(all {
-            assert(allocatorCapacityCorrect),
-            assert(buffer_capacity == CAPACITY),
-            stutter,
-        })
-    }
-    
-    /// Test: INV-MEM-04 — allocator capacity is stable across operations
-    run allocatorCapacityStableAcrossOpsTest = {
-        init
-        .then(producerWrite)
-        .then(producerWrite)
-        .then(consumerAdvance)
-        .then(all {
-            assert(allocatorCapacityCorrect),
-            assert(buffer_capacity == CAPACITY),
-            stutter,
-        })
-    }
-    
-    /// Test: INV-ALLOC-01 — alignment guarantee holds at init
-    run alignmentAtInitTest = {
-        init.then(all {
-            assert(alignmentGuarantee),
-            assert(buffer_aligned == true),
-            stutter,
-        })
-    }
-    
-    /// Test: INV-ALLOC-02 — zero overhead default at init
-    run zeroOverheadAtInitTest = {
-        init.then(all {
-            assert(zeroOverheadDefault),
-            assert(allocator_zst == true),
-            stutter,
-        })
-    }
-    
-    /// Test: INV-INIT-01 — producer write initializes the correct slot
-    run producerWriteInitializesSlotTest = {
-        init
-        .then(producerWrite)
-        .then(all {
-            assert(initializedRange),
+            assert(tl == 1),
+            assert(reserved == 0),
             assert(initialized == Set(0)),
             stutter,
         })
-        .then(producerWrite)
+    }
+
+    /// The window stops at the end of the buffer: at tl = 2 of 4, a
+    /// reservation of 3 holds 2 slots.
+    run reserveStopsAtBufferEndTest = {
+        init
+        .then(producerReserveN(2, false)).then(producerWrite).then(producerWrite).then(producerCommit)
+        .then(consumerDrainN(2))
+        .then(producerReserveN(3, false))
         .then(all {
-            assert(initializedRange),
-            assert(initialized == Set(0, 1)),
+            assert(reserved == 2),
+            assert(reservationContiguous),
             stutter,
         })
     }
-    
-    /// Test: INV-INIT-01 — consumer advance uninitializes the correct slot
-    run consumerAdvanceUninitializesSlotTest = {
+
+    /// A full ring by the cached head: the producer refreshes, and a
+    /// non-partial reservation larger than the free space fails while a
+    /// partial one takes what is free.
+    run partialReservationTest = {
         init
-        .then(producerWrite)
-        .then(producerWrite)
-        .then(producerWrite)
+        .then(producerReserveN(4, false))
+        .then(producerWrite).then(producerWrite).then(producerWrite).then(producerWrite)
+        .then(producerCommit)
+        .then(consumerDrainN(1))
+        // cached_head is still 0, so the ring looks full; head is 1.
+        .then(producerReserveN(2, false))
         .then(all {
-            assert(initialized == Set(0, 1, 2)),
+            assert(reserved == 0),
+            assert(cached_head == 1),
             stutter,
         })
-        .then(consumerAdvance)
+        .then(producerReserveN(2, true))
         .then(all {
-            assert(initializedRange),
-            assert(initialized == Set(1, 2)),
+            assert(reserved == 1),
+            assert(reservationDisjoint),
             stutter,
         })
-        .then(consumerAdvance)
+    }
+
+    /// After a direct consume, `cached_tail` trails `head` (#17's state);
+    /// `recv` then reloads `tail` instead of reading by the stale cache.
+    run cachedTailTrailsHeadTest = {
+        init
+        .then(producerReserveN(1, false)).then(producerWrite).then(producerCommit)
+        .then(consumerRecvN(1))
+        .then(all { assert(cached_tail == 1), assert(hd == 1), stutter })
+        .then(producerReserveN(2, false)).then(producerWrite).then(producerWrite).then(producerCommit)
+        .then(consumerDrainN(4))
         .then(all {
-            assert(initializedRange),
+            assert(hd == 3),
+            assert(cached_tail < hd),
+            assert(readWindowLen(hd, cached_tail) == 0),
+            stutter,
+        })
+        .then(producerReserveN(1, false)).then(producerWrite).then(producerCommit)
+        .then(consumerRecvN(4))
+        .then(all { assert(cached_tail == 4), assert(hd == 4), stutter })
+    }
+
+    /// `recv` reads only up to the cached tail, even when more is published.
+    run readByCachedTailTest = {
+        init
+        .then(producerReserveN(2, false)).then(producerWrite).then(producerWrite).then(producerCommit)
+        .then(consumerRecvN(1))
+        .then(all { assert(cached_tail == 2), assert(hd == 1), stutter })
+        .then(producerReserveN(1, false)).then(producerWrite).then(producerCommit)
+        .then(consumerRecvN(4))
+        .then(all {
+            assert(tl == 3),
+            assert(hd == 2),
+            assert(cached_tail == 2),
             assert(initialized == Set(2)),
             stutter,
         })
     }
-    
-    /// Test: INV-INIT-01 — initialized range after wrap-around
-    /// Exercises the modular arithmetic: after filling and partially
-    /// draining, new writes wrap around to index 0.
+
+    /// `recv` stops at the end of the buffer, then continues from slot 0.
+    run recvStopsAtBufferEndTest = {
+        init
+        .then(producerReserveN(3, false)).then(producerWrite).then(producerWrite).then(producerWrite).then(producerCommit)
+        .then(consumerDrainN(3))
+        .then(producerReserveN(4, true)).then(producerWrite).then(producerCommit)
+        .then(producerReserveN(2, false)).then(producerWrite).then(producerWrite).then(producerCommit)
+        .then(consumerRecvN(4))
+        .then(all { assert(hd == 4), assert(cached_tail == 6), stutter })
+        .then(consumerRecvN(4))
+        .then(all { assert(hd == 6), assert(initialized == Set()), stutter })
+    }
+
+    /// A closed ring refuses new reservations, but one made before the close
+    /// still commits.
+    run closeLetsOutstandingCommitTest = {
+        init
+        .then(producerReserveN(2, false))
+        .then(producerWrite)
+        .then(close)
+        .then(producerWrite)
+        .then(producerCommit)
+        .then(all { assert(tl == 2), assert(closedNoNewReservations), stutter })
+        .then(producerReserveN(1, false))
+        .then(all { assert(reserved == 0), stutter })
+    }
+
+    /// Wrap-around: slots are reused after the consumer frees them.
     run initializedRangeWrapAroundTest = {
         init
-        // Fill all 4 slots (indices 0,1,2,3)
-        .then(producerWrite)
-        .then(producerWrite)
-        .then(producerWrite)
-        .then(producerWrite)
+        .then(producerReserveN(4, false))
+        .then(producerWrite).then(producerWrite).then(producerWrite).then(producerWrite)
+        .then(producerCommit)
+        .then(consumerDrainN(2))
+        .then(producerReserveN(2, false))
+        .then(producerWrite).then(producerWrite)
+        .then(producerCommit)
         .then(all {
-            assert(initialized == Set(0, 1, 2, 3)),
-            stutter,
-        })
-        // Consume 2 (free indices 0,1)
-        .then(consumerAdvance)
-        .then(consumerAdvance)
-        .then(all {
-            assert(initialized == Set(2, 3)),
-            stutter,
-        })
-        // The producer's cache still says head = 0, so the ring looks full to
-        // it: it must refresh (the slow path) before it can write again.
-        .then(producerRefreshCache)
-        // Write 2 more — these wrap around to indices 0,1 (tl=4→idx 0, tl=5→idx 1)
-        .then(producerWrite)
-        .then(producerWrite)
-        .then(all {
-            assert(initializedRange),
             assert(initialized == Set(0, 1, 2, 3)),
             assert(tl == 6),
             assert(hd == 2),
-            stutter,
-        })
-    }
-    
-    /// Test: INV-INIT-01 — empty ring has no initialized slots
-    run emptyRingNoInitializedSlotsTest = {
-        init
-        .then(producerWrite)
-        .then(consumerAdvance)
-        .then(all {
-            assert(initializedRange),
-            assert(initialized == Set()),
-            assert(tl == hd),
-            stutter,
-        })
-    }
-    
-    /// Test: All allocator invariants hold through a full produce-consume cycle
-    run allocatorInvariantsThroughCycleTest = {
-        init
-        .then(all { assert(safetyInvariant), stutter, })
-        .then(producerWrite)
-        .then(all { assert(safetyInvariant), stutter, })
-        .then(producerWrite)
-        .then(all { assert(safetyInvariant), stutter, })
-        .then(consumerAdvance)
-        .then(all { assert(safetyInvariant), stutter, })
-        .then(producerWrite)
-        .then(all { assert(safetyInvariant), stutter, })
-        .then(consumerAdvance)
-        .then(all { assert(safetyInvariant), stutter, })
-        .then(consumerAdvance)
-        .then(all { assert(safetyInvariant), stutter, })
-    }
-
-    // =====================================================================
-    // NUMA INVARIANT TESTS (INV-NUMA-01, INV-NUMA-02, INV-NUMA-03)
-    // =====================================================================
-
-    /// Test: INV-NUMA-01 — NUMA placement valid at init
-    run numaPlacementAtInitTest = {
-        init.then(all {
-            assert(numaPlacementValid),
-            assert(numa_placement_valid == true),
-            stutter,
-        })
-    }
-
-    /// Test: INV-NUMA-02 — NUMA fallback safe at init
-    run numaFallbackAtInitTest = {
-        init.then(all {
-            assert(numaFallbackSafe),
-            assert(numa_fallback_safe == true),
-            stutter,
-        })
-    }
-
-    /// Test: INV-NUMA-03 — NUMA policy deterministic at init
-    run numaPolicyAtInitTest = {
-        init.then(all {
-            assert(numaPolicyDeterministic),
-            assert(numa_policy_deterministic == true),
-            stutter,
-        })
-    }
-
-    /// Test: NUMA invariants stable across produce-consume operations
-    run numaInvariantsStableAcrossOpsTest = {
-        init
-        .then(producerWrite)
-        .then(producerWrite)
-        .then(consumerAdvance)
-        .then(all {
-            assert(numaPlacementValid),
-            assert(numaFallbackSafe),
-            assert(numaPolicyDeterministic),
+            assert(safetyInvariant),
             stutter,
         })
     }

@@ -700,6 +700,21 @@ impl<T, A: BufferAllocator> Producer<T, A> {
         unsafe { self.ring().reserve_shared(n) }
     }
 
+    /// Reserves up to `n` slots: as many as are free, if fewer than `n`
+    /// (INV-RES-01). Crate-internal behavior that batch `send` uses, exposed
+    /// only to the Quint model-based tests (`tests/quint_mbt.rs`) so they
+    /// drive the real partial path. Not part of the public API.
+    #[cfg(feature = "quint-mbt")]
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn reserve_up_to(&mut self, n: usize) -> Option<Reservation<'_, T, A>> {
+        // SAFETY: as in `reserve`: `&mut self` is exclusive, this is the
+        // ring's only producer (INV-CH-01), and its calls stay on one thread
+        // (INV-SW-01).
+        unsafe { self.ring().reserve_up_to_shared(n) }
+    }
+
     /// Reserve with adaptive backoff. Spins, yields, then gives up.
     ///
     /// Takes `&mut self` for the same reason as [`Producer::reserve`].

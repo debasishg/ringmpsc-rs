@@ -1,14 +1,14 @@
 //! Quint Model-Based Testing Driver
 //!
-//! Connects the Quint formal specification (RingSPSC.qnt) to the actual Rust
-//! Ring<T> implementation using `quint-connect` for **automated trace generation**
+//! Connects the Quint formal specification (RingSPSC.qnt) to the real ring,
+//! through a one-producer `Channel<u64>`, using `quint-connect` for **automated trace generation**
 //! and conformance checking.
 //!
 //! # How It Works
 //!
 //! 1. `quint-connect` invokes the Quint CLI to simulate / run the RingSPSC.qnt spec
 //! 2. Generated traces (sequences of named actions + state snapshots in ITF format)
-//!    are replayed against the real `Ring<T>` implementation
+//!    are replayed against a real one-producer `Channel<u64>` (one `Ring`)
 //! 3. After each step the framework compares the driver's state with the spec's
 //!    expected state, catching any divergence automatically
 //!
@@ -25,7 +25,7 @@
 //! # Running
 //!
 //! ```bash
-//! # Run all quint-connected tests (spec-defined + random simulation)
+//! # Run the three random-simulation tests
 //! cargo test -p ringmpsc-rs --test quint_mbt --features quint-mbt --release
 //!
 //! # With verbose trace output (shows actions & state at each step)
@@ -47,36 +47,45 @@
 //!
 //! ```text
 //! ┌─────────────────┐     ┌─────────────────┐     ┌─────────────────┐
-//! │  RingSPSC.qnt   │────▶│  quint-connect  │────▶│    Ring<T>      │
-//! │  (Quint spec)   │     │  (trace driver) │     │  (Rust impl)    │
+//! │  RingSPSC.qnt   │────▶│  quint-connect  │────▶│ Channel<u64>    │
+//! │  (Quint spec)   │     │  (trace driver) │     │  (one Ring)     │
 //! └─────────────────┘     └─────────────────┘     └─────────────────┘
 //!         │                       │                       │
 //!         ▼                       ▼                       ▼
 //!    Simulation traces      Execute actions         Verify state
-//!    from spec model        on real Ring            matches spec
+//!    from spec model        on the real ring        matches spec
 //! ```
 //!
 //! # State Mapping
 //!
-//! | Quint variable     | Rust driver field     | Ring<T> correspondence            |
-//! |--------------------|-----------------------|-----------------------------------|
-//! | `head`             | `consumed`            | `Ring.head` (AtomicU64)           |
-//! | `tail`             | `produced`            | `Ring.tail` (AtomicU64)           |
-//! | `cached_head`      | `cached_head`         | `Ring.cached_head` (UnsafeCell)   |
-//! | `cached_tail`      | `cached_tail`         | `Ring.cached_tail` (UnsafeCell)   |
-//! | `items_produced`   | `items_produced`      | (external counter)                |
-//! | `buffer_capacity`  | `buffer_capacity`     | CAPACITY (INV-MEM-04)             |
-//! | `initialized`      | `initialized_slots`   | Set of init'd indices (INV-INIT-01)|
-//! | `buffer_aligned`   | `buffer_aligned`      | true for HeapAllocator (INV-ALLOC-01)|
-//! | `allocator_zst`    | `allocator_zst`       | true for HeapAllocator (INV-ALLOC-02)|
-//! | `numa_placement_valid` | `numa_placement_valid` | true (INV-NUMA-01)           |
-//! | `numa_fallback_safe`   | `numa_fallback_safe`   | true (INV-NUMA-02)           |
-//! | `numa_policy_deterministic` | `numa_policy_deterministic` | true (INV-NUMA-03) |
+//! | Quint variable   | Driver field      | Checked against the real `Ring<u64>`             |
+//! |------------------|-------------------|--------------------------------------------------|
+//! | `hd`             | `head`            | items consumed, counted from real consume calls  |
+//! | `tl`             | `tail`            | items the real commits published                 |
+//! | `cached_head`    | `cached_head`     | mirrors the model (the real one is private)      |
+//! | `cached_tail`    | `cached_tail`     | the real `readable()` window must match it       |
+//! | `reserved`       | `reserved`        | the real `reserve` result's length (0 = `None`)  |
+//! | `written`        | `written`         | items pushed into the open reservation           |
+//! | `items_produced` | `items_produced`  | (the model's bound)                              |
+//! | `initialized`    | `initialized`     | slots of `[head, tail + written)` (INV-INIT-01)  |
+//! | `closed`         | `closed`          | the real `is_closed()`                           |
+//! | `close_bound`    | `close_bound`     | `tail + reserved` at the close                   |
+//!
+//! The driver runs a one-producer `Channel<u64>`, so the producer's
+//! reservation (borrowed from the `Producer`) and the `Consumer` are separate
+//! handles: a reservation stays open across steps while the consumer acts,
+//! and a reservation made before `close` still commits after it, as the model
+//! allows. A one-ring `Consumer::recv` is `Ring::recv` (`readable` +
+//! `advance`), and `consume_all_up_to` is `consume_up_to`.
+//!
+//! `reserve_up_to` (the partial reservation) is crate-internal; the
+//! `quint-mbt` feature exposes it on `Producer` (hidden from the docs) so a
+//! partial step runs the real partial path of `reserve_impl`.
 
 #![cfg(feature = "quint-mbt")]
 
 use quint_connect::*;
-use ringmpsc_rs::{Config, Ring};
+use ringmpsc_rs::{Channel, Config, Consumer, Producer, Reservation};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -89,9 +98,7 @@ use std::sync::OnceLock;
 fn is_verbose() -> bool {
     static VERBOSE: OnceLock<bool> = OnceLock::new();
     *VERBOSE.get_or_init(|| {
-        std::env::var("QUINT_VERBOSE")
-            .map(|v| v != "0" && !v.is_empty())
-            .unwrap_or(false)
+        std::env::var("QUINT_VERBOSE").is_ok_and(|v| v != "0" && !v.is_empty())
     })
 }
 
@@ -114,62 +121,41 @@ fn runtime_seed() -> String {
 // STATE — Mirrors Quint's RingSPSC module variables
 // =============================================================================
 
-/// State representation matching the Quint state variables in RingSPSC.qnt.
+/// The Quint state variables of RingSPSC.qnt, deserialized from each ITF
+/// trace state and built from the driver by [`State::from_driver`].
 ///
-/// Deserialized from ITF trace output by `quint-connect` and also constructed
-/// from the driver's internal tracking via [`State::from_driver`] for comparison.
-///
-/// Note: Quint built-in names `head`/`tail` (list ops) required renaming to
-/// `hd`/`tl` in the spec. We use `#[serde(rename)]` to keep Rust field names
-/// readable while matching the Quint variable names in ITF traces.
+/// `head`/`tail` are Quint built-ins, so the spec calls them `hd`/`tl`.
 #[derive(Eq, PartialEq, Deserialize, Debug)]
 struct RingSPSCState {
-    /// Consumer's read position (Quint: `hd`)
     #[serde(rename = "hd")]
     head: i64,
-    /// Producer's write position (Quint: `tl`)
     #[serde(rename = "tl")]
     tail: i64,
-    /// Producer's cached view of head (Quint: `cached_head`)
     cached_head: i64,
-    /// Consumer's cached view of tail (Quint: `cached_tail`)
     cached_tail: i64,
-    /// Total items produced (Quint: `items_produced`)
+    reserved: i64,
+    written: i64,
     items_produced: i64,
-    /// Buffer capacity as allocated (Quint: `buffer_capacity`, INV-MEM-04)
-    buffer_capacity: i64,
-    /// Set of initialized buffer indices (Quint: `initialized`, INV-INIT-01)
-    /// Note: We use BTreeSet<i64> rather than itf::value::Set<i64> because the
-    /// ITF Value deserializer presents Value::Set as a sequence, which BTreeSet
-    /// handles correctly, while itf::value::Set expects a JSON map {"#set": [...]}.
+    /// `BTreeSet`, not `itf::value::Set`: the ITF deserializer presents a
+    /// set as a sequence.
     initialized: BTreeSet<i64>,
-    /// Whether buffer is aligned (Quint: `buffer_aligned`, INV-ALLOC-01)
-    buffer_aligned: bool,
-    /// Whether allocator is ZST (Quint: `allocator_zst`, INV-ALLOC-02)
-    allocator_zst: bool,
-    /// Whether NUMA placement is valid (Quint: `numa_placement_valid`, INV-NUMA-01)
-    numa_placement_valid: bool,
-    /// Whether NUMA fallback is safe (Quint: `numa_fallback_safe`, INV-NUMA-02)
-    numa_fallback_safe: bool,
-    /// Whether NUMA policy is deterministic (Quint: `numa_policy_deterministic`, INV-NUMA-03)
-    numa_policy_deterministic: bool,
+    closed: bool,
+    close_bound: i64,
 }
 
 impl State<RingSPSCDriver> for RingSPSCState {
     fn from_driver(driver: &RingSPSCDriver) -> quint_connect::Result<Self> {
         Ok(RingSPSCState {
-            head: driver.consumed as i64,
-            tail: driver.produced as i64,
+            head: driver.head as i64,
+            tail: driver.tail as i64,
             cached_head: driver.cached_head as i64,
             cached_tail: driver.cached_tail as i64,
+            reserved: driver.reserved as i64,
+            written: driver.written as i64,
             items_produced: driver.items_produced as i64,
-            buffer_capacity: driver.buffer_capacity as i64,
-            initialized: driver.initialized_slots.iter().map(|&i| i as i64).collect(),
-            buffer_aligned: driver.buffer_aligned,
-            allocator_zst: driver.allocator_zst,
-            numa_placement_valid: driver.numa_placement_valid,
-            numa_fallback_safe: driver.numa_fallback_safe,
-            numa_policy_deterministic: driver.numa_policy_deterministic,
+            initialized: driver.initialized.iter().map(|&i| i as i64).collect(),
+            closed: driver.closed,
+            close_bound: driver.close_bound as i64,
         })
     }
 }
@@ -178,66 +164,135 @@ impl State<RingSPSCDriver> for RingSPSCState {
 // DRIVER — Connects Ring<T> to Quint spec actions
 // =============================================================================
 
-/// Test driver connecting the `Ring<u64>` implementation to the Quint spec.
-///
-/// Maintains **two layers**:
-/// - A real `Ring<u64>` exercised on each produce/consume action (conformance)
-/// - Abstract state tracking that mirrors Quint's variables (state comparison)
-///
-/// The abstract tracking follows the Quint model's logic exactly, while the
-/// real Ring verifies that the Rust implementation accepts every operation the
-/// spec says should succeed.
-struct RingSPSCDriver {
-    /// The real ring buffer under test
-    ring: Ring<u64>,
-    /// Tracks consumer position — matches Quint's `head`
-    consumed: u64,
-    /// Tracks producer position — matches Quint's `tail`
-    produced: u64,
-    /// Tracks producer's cached head — matches Quint's `cached_head`
-    cached_head: u64,
-    /// Tracks consumer's cached tail — matches Quint's `cached_tail`
-    cached_tail: u64,
-    /// Total items produced — matches Quint's `items_produced`
-    items_produced: u64,
-    /// Buffer capacity as allocated — matches Quint's `buffer_capacity` (INV-MEM-04)
-    buffer_capacity: u64,
-    /// Set of initialized buffer indices — matches Quint's `initialized` (INV-INIT-01)
-    initialized_slots: BTreeSet<u64>,
-    /// Whether buffer is aligned — matches Quint's `buffer_aligned` (INV-ALLOC-01)
-    buffer_aligned: bool,
-    /// Whether allocator is ZST — matches Quint's `allocator_zst` (INV-ALLOC-02)
-    allocator_zst: bool,
-    /// Whether NUMA placement is valid — matches Quint's `numa_placement_valid` (INV-NUMA-01)
-    numa_placement_valid: bool,
-    /// Whether NUMA fallback is safe — matches Quint's `numa_fallback_safe` (INV-NUMA-02)
-    numa_fallback_safe: bool,
-    /// Whether NUMA policy is deterministic — matches Quint's `numa_policy_deterministic` (INV-NUMA-03)
-    numa_policy_deterministic: bool,
-}
-
 /// Ring capacity (2^2 = 4), matching CAPACITY = 4 in RingSPSC.qnt
 const CAPACITY: u64 = 4;
 
+/// The channel's one producer and its open reservation, if any.
+///
+/// `Producer::reserve` borrows the producer mutably for as long as the
+/// reservation lives, and the driver must keep that reservation across trace
+/// steps. So the producer lives in a leaked box that this struct frees in
+/// `Drop`, after the reservation.
+struct ProducerSide {
+    reservation: Option<Reservation<'static, u64>>,
+    producer: *mut Producer<u64>,
+}
+
+impl ProducerSide {
+    fn new(producer: Producer<u64>) -> Self {
+        Self {
+            reservation: None,
+            producer: Box::into_raw(Box::new(producer)),
+        }
+    }
+
+    /// `Producer::reserve(n)`, or `reserve_up_to(n)` when `partial`; the
+    /// reservation is kept in `self`.
+    fn reserve(&mut self, n: usize, partial: bool) -> Option<&mut Reservation<'static, u64>> {
+        assert!(self.reservation.is_none(), "one reservation at a time");
+        // Safety: (INV-SW-01) `producer` came from `Box::into_raw` and is
+        // freed only in `Drop`, after `reservation`, so the borrow outlives
+        // every use. No reservation is open (asserted above), and the driver
+        // touches the producer only here, so this is the only reference.
+        let producer: &'static mut Producer<u64> = unsafe { &mut *self.producer };
+        self.reservation = if partial {
+            producer.reserve_up_to(n)
+        } else {
+            producer.reserve(n)
+        };
+        self.reservation.as_mut()
+    }
+
+    /// Drops the open reservation unwritten and uncommitted.
+    fn release(&mut self) {
+        self.reservation = None;
+    }
+}
+
+impl Drop for ProducerSide {
+    fn drop(&mut self) {
+        self.reservation = None;
+        // Safety: (INV-SW-01) `producer` came from `Box::into_raw` in `new`
+        // and is freed only here, after the reservation borrowing it.
+        drop(unsafe { Box::from_raw(self.producer) });
+    }
+}
+
+/// Runs each trace step on a real one-producer `Channel<u64>` and keeps the
+/// model's state beside it. Item `i` is the value `i`, so every consume also
+/// checks FIFO order.
+struct RingSPSCDriver {
+    // Field order is drop order: the reservation goes before the channel.
+    producer: ProducerSide,
+    consumer: Consumer<u64>,
+    channel: Channel<u64>,
+    head: u64,
+    tail: u64,
+    cached_head: u64,
+    cached_tail: u64,
+    reserved: u64,
+    written: u64,
+    items_produced: u64,
+    initialized: BTreeSet<u64>,
+    closed: bool,
+    close_bound: u64,
+}
+
 impl Default for RingSPSCDriver {
     fn default() -> Self {
-        // capacity = 2^2 = 4, matching CAPACITY = 4 in RingSPSC.qnt
-        let config = Config::new(2, 1, false);
+        let channel = Channel::new(Config::new(2, 1, false));
+        let producer = ProducerSide::new(channel.register().expect("one producer"));
+        let consumer = channel.consumer().expect("one consumer");
         Self {
-            ring: Ring::new(config),
-            consumed: 0,
-            produced: 0,
+            producer,
+            consumer,
+            channel,
+            head: 0,
+            tail: 0,
             cached_head: 0,
             cached_tail: 0,
+            reserved: 0,
+            written: 0,
             items_produced: 0,
-            buffer_capacity: CAPACITY,       // INV-MEM-04: allocator provides CAPACITY slots
-            initialized_slots: BTreeSet::new(), // INV-INIT-01: empty at start
-            buffer_aligned: true,            // INV-ALLOC-01: HeapAllocator is aligned
-            allocator_zst: true,             // INV-ALLOC-02: HeapAllocator is ZST
-            numa_placement_valid: true,      // INV-NUMA-01: placement valid
-            numa_fallback_safe: true,        // INV-NUMA-02: fallback safe
-            numa_policy_deterministic: true,  // INV-NUMA-03: policy deterministic
+            initialized: BTreeSet::new(),
+            closed: false,
+            close_bound: 0,
         }
+    }
+}
+
+/// `read_window`'s length, as in the model: none when `t <= h`.
+fn read_window_len(h: u64, t: u64) -> u64 {
+    if t <= h {
+        0
+    } else {
+        (t - h).min(CAPACITY - h % CAPACITY)
+    }
+}
+
+impl RingSPSCDriver {
+    /// `reserve(n)`, or `reserve_up_to(n)` for a partial step; the
+    /// reservation stays open. Returns its length, 0 for `None`.
+    fn real_reserve(&mut self, n: u64, partial: bool) -> u64 {
+        self.producer
+            .reserve(n as usize, partial)
+            .map_or(0, |r| r.len() as u64)
+    }
+
+    /// The ring's `close()` (what `Producer::close` calls).
+    fn close(&mut self) {
+        let ring = self.channel.get_ring(0).expect("ring 0");
+        ring.close();
+        assert!(ring.is_closed());
+        self.closed = true;
+        self.close_bound = self.tail + self.reserved;
+    }
+
+    fn consume(&mut self, k: u64) {
+        for seq in self.head..self.head + k {
+            self.initialized.remove(&(seq % CAPACITY));
+        }
+        self.head += k;
     }
 }
 
@@ -245,94 +300,101 @@ impl Driver for RingSPSCDriver {
     type State = RingSPSCState;
 
     fn step(&mut self, step: &Step) -> quint_connect::Result {
-        let verbose = is_verbose();
-        let action = &step.action_taken;
+        self.apply(step)?;
+        if is_verbose() {
+            eprintln!(
+                "  [{}] hd={} tl={} cached_head={} cached_tail={} reserved={} written={} closed={}",
+                step.action_taken,
+                self.head,
+                self.tail,
+                self.cached_head,
+                self.cached_tail,
+                self.reserved,
+                self.written,
+                self.closed
+            );
+        }
+        Ok(())
+    }
+}
 
+impl RingSPSCDriver {
+    /// Runs one trace step on the real ring and the mirrored state.
+    fn apply(&mut self, step: &Step) -> quint_connect::Result {
         switch!(step {
             init => {
                 *self = Self::default();
-                if verbose {
-                    eprintln!("  [init] head=0 tail=0 cached_head=0 cached_tail=0 items_produced=0 buffer_capacity={} initialized={{}} buffer_aligned=true allocator_zst=true numa_placement_valid=true numa_fallback_safe=true numa_policy_deterministic=true", CAPACITY);
-                }
             },
 
             // -----------------------------------------------------------------
-            // PRODUCER ACTIONS
+            // PRODUCER
             // -----------------------------------------------------------------
 
-            producerReserveFast => {
-                // Guard-only action — no state mutation in Quint.
-                // The guard `producerHasSpace(tail, cached_head)` was verified
-                // during trace generation. Nothing to execute.
-                if verbose {
-                    eprintln!("  [{action}] (guard-only, no state change)");
+            producerReserve(n: i64, partial: bool) => {
+                let (n, want) = (n as u64, (n as u64).min(CAPACITY));
+                let len = self.real_reserve(n, partial);
+                if !self.closed {
+                    // The model's cache: kept on the fast path, reloaded on
+                    // the slow one.
+                    let fast_space = CAPACITY - (self.tail - self.cached_head);
+                    if fast_space < want {
+                        self.cached_head = self.head;
+                    }
                 }
-            },
-
-            producerRefreshCache => {
-                // Quint: cached_head' = head
-                // Models the slow-path Acquire load of head in reserve().
-                self.cached_head = self.consumed;
-                if verbose {
-                    eprintln!("  [{action}] cached_head <- head = {}", self.cached_head);
-                }
+                self.reserved = len;
             },
 
             producerWrite => {
-                // Quint: tail' = tail + 1, items_produced' = items_produced + 1
-                //        initialized' = initialized.union(Set(tl % CAPACITY))
-                // Drive the real Ring to verify conformance.
-                let slot_idx = self.produced % CAPACITY;
-                let mut reserved = self.ring.reserve(1)
-                    .expect("reserve(1) should succeed: the Quint guard ensures (tail - cached_head) < CAPACITY, and cachesLag gives cached_head <= head");
-                // Safety-note: write value then commit (zero-copy reservation pattern)
-                assert!(reserved.push(self.produced).is_ok());
-                reserved.commit();
-                self.produced += 1;
+                let seq = self.tail + self.written;
+                let r = self.producer.reservation.as_mut().expect("a reservation is open");
+                assert!(r.push(seq).is_ok(), "the reservation has room for the write");
+                self.initialized.insert(seq % CAPACITY);
+                self.written += 1;
                 self.items_produced += 1;
-                self.initialized_slots.insert(slot_idx);  // INV-INIT-01
-                if verbose {
-                    eprintln!("  [{action}] tail={} items_produced={} initialized={:?}", self.produced, self.items_produced, self.initialized_slots);
-                }
             },
+
+            producerCommit => {
+                let r = self.producer.reservation.take().expect("a reservation is open");
+                assert_eq!(r.commit() as u64, self.written, "commit publishes what was written");
+                self.producer.release();
+                self.tail += self.written;
+                self.reserved = 0;
+                self.written = 0;
+            },
+
+            close => self.close(),
+
+            closeLate => self.close(),
 
             // -----------------------------------------------------------------
-            // CONSUMER ACTIONS
+            // CONSUMER
             // -----------------------------------------------------------------
 
-            consumerReadFast => {
-                // Guard-only action — no state mutation in Quint.
-                // The guard `consumerHasItems(cached_tail, head)` was verified
-                // during trace generation. Nothing to execute.
-                if verbose {
-                    eprintln!("  [{action}] (guard-only, no state change)");
+            consumerRecv(k: i64) => {
+                let k = k as u64;
+                // recv reloads tail only when its cache shows nothing past head.
+                if self.cached_tail <= self.head {
+                    self.cached_tail = self.tail;
                 }
+                let expected = k.min(read_window_len(self.head, self.cached_tail));
+                let mut out = vec![u64::MAX; k as usize];
+                let got = self.consumer.recv(&mut out) as u64;
+                assert_eq!(got, expected, "recv count: the window the cached tail shows");
+                for (i, &item) in out[..got as usize].iter().enumerate() {
+                    assert_eq!(item, self.head + i as u64, "items arrive in order");
+                }
+                self.consume(got);
             },
 
-            consumerRefreshCache => {
-                // Quint: cached_tail' = tail
-                // Models the slow-path Acquire load of tail in consume_batch().
-                self.cached_tail = self.produced;
-                if verbose {
-                    eprintln!("  [{action}] cached_tail <- tail = {}", self.cached_tail);
-                }
-            },
-
-            consumerAdvance => {
-                // Quint: head' = head + 1
-                //        initialized' = initialized.exclude(Set(hd % CAPACITY))
-                // Drive the real Ring — consume exactly 1 item.
-                let slot_idx = self.consumed % CAPACITY;
-                let consumed = self.ring.consume_up_to(1, |_item| {});
-                assert_eq!(
-                    consumed, 1,
-                    "consume_up_to(1) should return 1: Quint guard ensures head < tail"
-                );
-                self.consumed += 1;
-                self.initialized_slots.remove(&slot_idx);  // INV-INIT-01
-                if verbose {
-                    eprintln!("  [{action}] head={} initialized={:?}", self.consumed, self.initialized_slots);
-                }
+            consumerDrain(max: i64) => {
+                let head = self.head;
+                let mut next = head;
+                let got = self.consumer.consume_all_up_to(max as usize, |&item| {
+                    assert_eq!(item, next, "items arrive in order");
+                    next += 1;
+                }) as u64;
+                assert_eq!(got, (self.tail - head).min(max as u64), "consume_up_to count");
+                self.consume(got);
             },
         })
     }
@@ -391,22 +453,29 @@ fn simulation() {
     }
 }
 
-/// Broader state-space exploration via more samples (`max_samples = 20`).
-///
-/// Each sample is one independent simulation trace (a random walk through
-/// the spec's state space). More samples means more diverse action
-/// interleavings are covered. Uses a fixed seed (`1729`) so the set of 20
-/// traces is fully reproducible across runs.
-///
-/// Note: this is *wider* exploration (more traces), not longer traces —
-/// `max_steps` is left at the default.
-#[quint_run(spec = "tla/RingSPSC.qnt", main = "RingSPSC", seed = "1729", max_samples = 20)]
+/// 20 traces of up to 40 steps from `stepLateClose`, which closes only after
+/// half the items are written, so traces spend longer on an open ring. Fixed
+/// seed (`1729`), so the traces are reproducible.
+#[quint_run(
+    spec = "tla/RingSPSC.qnt",
+    main = "RingSPSC",
+    step = "stepLateClose",
+    seed = "1729",
+    max_samples = 20,
+    max_steps = 40
+)]
 fn simulation_deep() -> impl Driver {
     RingSPSCDriver::default()
 }
 
-/// Another seed for broader coverage across CI runs.
-#[quint_run(spec = "tla/RingSPSC.qnt", main = "RingSPSC", seed = "314159")]
+/// As `simulation_deep`, with the default number of traces and another seed.
+#[quint_run(
+    spec = "tla/RingSPSC.qnt",
+    main = "RingSPSC",
+    step = "stepLateClose",
+    seed = "314159",
+    max_steps = 40
+)]
 fn simulation_seed_variation() -> impl Driver {
     RingSPSCDriver::default()
 }

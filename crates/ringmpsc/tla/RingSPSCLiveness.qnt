@@ -1,42 +1,47 @@
-// Quint Liveness Specification for SPSC Ring Buffer
+// Liveness properties of the SPSC ring model (RingSPSC.qnt).
 //
-// This module holds the temporal (liveness) properties for RingSPSC.qnt,
-// expressible in Quint since 0.32.0 introduced the `leadsTo` operator
-// (the TLA+ `~>`). It lives in a separate module so that the safety spec
-// (RingSPSC.qnt) remains loadable by Quint < 0.32.0 toolchains — in
-// particular the quint-connect MBT pipeline, which only needs the safety
-// module.
+// They live in their own module so the safety module stays loadable by
+// toolchains without `leadsTo` (Quint < 0.32.0), such as the quint-connect
+// MBT pipeline.
 //
-// History: this property originated as `EventuallyConsumed` in the retired
-// RingSPSC.tla. There it was never actually checked — the `PROPERTIES`
-// entry in RingSPSC.cfg was commented out ("requires fairness assumptions"),
-// and the TLA+ behavior spec `Init /\ [][Next]_vars` declared no fairness,
-// so the property was unprovable as written: a behavior that stutters
-// forever after producing MaxItems items violates it. The Quint port states
-// the required weak-fairness assumption explicitly in the property, making
-// this the first formulation that verification can actually discharge.
+// Each property states the fairness it needs. Without fairness either side
+// may simply stop, and neither property could hold.
 //
-// Run with (requires Quint >= 0.32.0, JDK 21+):
+// Run with (Quint >= 0.32.0, JDK 21+):
 //   quint verify RingSPSCLiveness.qnt --main=RingSPSCLiveness \
 //       --temporal=eventuallyConsumed --backend=tlc
+//   quint verify RingSPSCLiveness.qnt --main=RingSPSCLiveness \
+//       --temporal=producerProgress --backend=tlc
 
 module RingSPSCLiveness {
     import RingSPSC.* from "./RingSPSC"
 
-    /// Weak fairness on the consumer's advance action: if consuming is
-    /// continuously enabled (hd < tl), it eventually happens. This is the
-    /// assumption the TLA+ spec's prose comment gestured at but never
-    /// declared formally (no WF_vars in the behavior spec).
-    ///
-    /// The witness variable is `hd`: consumerAdvance always changes it,
-    /// so <<consumerAdvance>>_hd is exactly a non-stuttering advance.
-    temporal consumerFair = weakFair(consumerAdvance, hd)
+    /// A consumer that keeps trying to drain does drain: if items stay
+    /// available, a `consume_up_to` / `consume_batch` step eventually
+    /// happens. `consumerDrain` always moves `hd`.
+    temporal consumerFair = weakFair(consumerDrain, hd)
 
-    /// EventuallyConsumed (ex RingSPSC.tla): once the producer has produced
-    /// everything (items_produced == MAX_ITEMS), the consumer eventually
-    /// drains the ring (hd == tl) — provided the consumer is treated fairly.
-    /// Without the fairness antecedent this is unprovable: the system may
-    /// stutter forever with items still in the ring.
+    /// A producer that keeps trying to reserve one slot does: if a
+    /// `reserve(1)` that changes something (it reserves, or refreshes a stale
+    /// `cached_head`) stays possible, it eventually happens.
+    action producerReserveOne = producerReserveN(1, false)
+    temporal producerFair = weakFair(producerReserveOne, (cached_head, reserved))
+
+    /// The producer is finished: no reservation outstanding, and it has
+    /// written everything or the ring is closed.
+    val producerDone: bool = reserved == 0 and (closed or items_produced == MAX_ITEMS)
+
+    /// Once the producer is finished, the consumer drains the ring. Holds
+    /// with or without a close.
     temporal eventuallyConsumed =
-        consumerFair.implies((items_produced == MAX_ITEMS).leadsTo(hd == tl))
+        consumerFair.implies(producerDone.leadsTo(hd == tl))
+
+    /// A producer waiting for space gets it, even if its `cached_head` is
+    /// stale: the consumer drains, and the producer's next attempt reloads
+    /// `head` on the slow path. Unless the ring is closed first.
+    temporal producerProgress =
+        (consumerFair and producerFair).implies(
+            (not(closed) and reserved == 0 and items_produced < MAX_ITEMS)
+                .leadsTo(reserved > 0 or closed)
+        )
 }

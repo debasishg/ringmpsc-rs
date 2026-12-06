@@ -151,8 +151,9 @@ module RingSPSC {
     val happensBefore: bool = hd <= tl
 
     // Combined safety property checked by model checker
-    // NOTE: Simplified — the actual safetyInvariant also includes allocator invariants:
-    //   allocatorCapacityCorrect, alignmentGuarantee, zeroOverheadDefault, initializedRange.
+    // NOTE: Simplified — the actual safetyInvariant also includes cachesLag, cacheBound,
+    //   reservationDisjoint, reservationContiguous, writtenWithinReservation,
+    //   initializedRange, closedNoNewReservations and noDeadlock.
     //   See RingSPSC.qnt for the full definition.
     val safetyInvariant: bool = boundedCount and happensBefore
 }
@@ -160,37 +161,48 @@ module RingSPSC {
 
 ### How Actions Preserve the Invariant
 
-The Quint spec also encodes **state transitions** that must preserve INV-SEQ-01:
+The Quint spec also encodes **state transitions** that must preserve INV-SEQ-01. Simplified from
+`RingSPSC.qnt`, which also tracks the reservation, `initialized` and `closed`:
 
 ```quint
-    // ProducerWrite: Can only write if the producer's cache says count < capacity
+    // producerReserveN: the window it grants never goes past free space
     // ┌────────────────────────────────────────────────────────┐
-    // │  PRECONDITION: (tl - cached_head) < CAPACITY           │
-    // │  With cachesLag (cached_head <= hd), this implies      │
-    // │  (tl - hd) < CAPACITY, which PRESERVES INV-SEQ-01      │
+    // │  reserveOutcome grants at most freeSpace(tl, cached_head) │
+    // │  (or, after reloading head, freeSpace(tl, hd)). With     │
+    // │  cachesLag (cached_head <= hd) the window [tl, tl+len)   │
+    // │  never overlaps [hd, tl): reservationDisjoint            │
     // └────────────────────────────────────────────────────────┘
-    action producerWrite = all {
-        producerHasSpace(tl, cached_head), // ◄── guard ensures bounded count
-        items_produced < MAX_ITEMS,
-        tl' = tl + 1,                      // ◄── only increments (monotonic)
-        items_produced' = items_produced + 1,
-        hd' = hd,                          // unchanged
-        cached_head' = cached_head,
-        cached_tail' = cached_tail,
+    action producerReserveN(n: int, partial: bool): bool = all {
+        reserved == 0,
+        val r = reserveOutcome(tl, cached_head, hd, n, partial)
+        all { cached_head' = r._1, reserved' = r._2 },
+        // ... other variables unchanged
     }
 
-    // ConsumerAdvance: Can only consume if count > 0
+    // producerCommit: publishes what was written into the window
     // ┌────────────────────────────────────────────────────────┐
-    // │  PRECONDITION: (tl - hd) > 0                           │
-    // │  Ensures hd never exceeds tl (non-negative count)      │
+    // │  written <= reserved, so tl' - hd <= CAPACITY:          │
+    // │  PRESERVES INV-SEQ-01                                   │
     // └────────────────────────────────────────────────────────┘
-    action consumerAdvance = all {
-        (tl - cached_tail) > 0,            // ◄── guard ensures items exist
-        hd' = hd + 1,                      // ◄── only increments (monotonic)
-        tl' = tl,                          // unchanged
-        cached_head' = cached_head,
-        cached_tail' = cached_tail,
-        items_produced' = items_produced,
+    action producerCommit = all {
+        reserved > 0,
+        tl' = tl + written,              // ◄── only increases (monotonic)
+        reserved' = 0,
+        written' = 0,
+        // ... other variables unchanged
+    }
+
+    // consumerDrainN: consumes at most what is published
+    // ┌────────────────────────────────────────────────────────┐
+    // │  k <= tl - hd, so hd never passes tl                    │
+    // └────────────────────────────────────────────────────────┘
+    action consumerDrainN(max: int): bool = all {
+        hd < tl,
+        val k = min(tl - hd, max)
+        all {
+            hd' = hd + k,                // ◄── only increases (monotonic)
+            // ... other variables unchanged
+        },
     }
 ```
 
@@ -209,7 +221,7 @@ The Quint spec also encodes **state transitions** that must preserve INV-SEQ-01:
 │  │    State 2: head=0, tail=2  → count=2 ≤ 4 ✓                  │      │
 │  │    ...                                                       │      │
 │  │    State N: head=0, tail=4  → count=4 ≤ 4 ✓                  │      │
-│  │    State N+1: ProducerWrite BLOCKED (precondition false)     │      │
+│  │    State N+1: producerReserve gets nothing (ring full)       │      │
 │  │    ...                                                       │      │
 │  │                                                              │      │
 │  │  ✅ Model checking completed. No error has been found.       │      │

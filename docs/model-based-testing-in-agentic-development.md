@@ -136,9 +136,9 @@ compares both automatically — no hand-written invariant check is needed.
 
 > For the full `RingSPSCState` and `State::from_driver()` implementation, see
 > [FORMAL_VERIFICATION_WORKFLOW.md §3 — State Struct](FORMAL_VERIFICATION_WORKFLOW.md#state-struct-deserialized-from-itf-traces).
-> The actual struct includes additional allocator-tracking fields (`buffer_capacity`,
-> `initialized`, `buffer_aligned`, `allocator_zst`) for INV-MEM-04, INV-ALLOC-01/02, and
-> INV-INIT-01. See [quint_mbt.rs](../crates/ringmpsc/tests/quint_mbt.rs) for the full code.
+> The actual struct also has the reservation (`reserved`, `written`), `initialized`
+> (INV-INIT-01), `closed` and `close_bound`. See [quint_mbt.rs](../crates/ringmpsc/tests/quint_mbt.rs)
+> for the full code.
 
 > **Note:** Quint v0.30.0 reserves `head` and `tail` as built-in list operations, so the spec uses `hd`/`tl`. The `#[serde(rename)]` attributes bridge this naming gap transparently.
 
@@ -158,15 +158,14 @@ Actual state from Ring<T> driver:
 The `RingSPSCDriver` wraps the real `Ring<u64>` and uses `quint-connect`'s `switch!` macro
 to dispatch each Quint action to the corresponding `Ring<T>` operation.
 
-> For the full `Driver::step` implementation with all six actions, see
-> [FORMAL_VERIFICATION_WORKFLOW.md §3 — Driver](FORMAL_VERIFICATION_WORKFLOW.md#driver-connects-ringt-to-quint-actions).
-> The actual driver also tracks allocator state (`initialized_slots: BTreeSet<u64>`,
-> `buffer_capacity`, etc.) alongside the core protocol fields.
+> For a sketch of `Driver::step`, see
+> [FORMAL_VERIFICATION_WORKFLOW.md §3 — Driver](FORMAL_VERIFICATION_WORKFLOW.md#driver-connects-the-real-ring-to-quint-actions).
+> The actual driver handles all seven actions of `step` and `stepLateClose`.
 
 Key observations:
 
-- **Producer and consumer actions call the *real* `Ring<T>`** — `reserve(1)`, `commit()`, `consume_up_to(1)` — not mock implementations.
-- **Guard-only actions** (`producerReserveFast`, `consumerReadFast`) model precondition checks in the spec but require no state mutation; the Quint simulator already verified the guard during trace generation.
+- **Producer and consumer actions call the *real* ring**, through a one-producer `Channel<u64>` — `reserve(n)` / `reserve_up_to(n)`, `push`, `commit()`, `recv`, `consume_all_up_to` — not mock implementations. The driver checks each result (a reservation's length, a `recv` window, a drain count, FIFO values) against the spec's next state.
+- **Every action changes something or checks something**: since #63 the spec has no guard-only actions; a reserve that gets nothing still runs the real `reserve` and checks it returned `None`.
 - **No invariant re-implementation** — `boundedCount` and `happensBefore` are verified implicitly through state comparison at every step.
 
 ### 3.3 Automated Trace Generation: `#[quint_run]` and Seed-Based Simulation
@@ -256,12 +255,11 @@ fn is_verbose() -> bool {
 When enabled, each step prints the action name and resulting state to stderr:
 
 ```text
-  [init] head=0 tail=0 cached_head=0 cached_tail=0 items_produced=0
-  [producerWrite] tail=1 items_produced=1
-  [producerWrite] tail=2 items_produced=2
-  [consumerRefreshCache] cached_tail <- tail = 2
-  [consumerAdvance] head=1
-  [producerRefreshCache] cached_head <- head = 1
+  [init] hd=0 tl=0 cached_head=0 cached_tail=0 reserved=0 written=0 closed=false
+  [producerReserve] hd=0 tl=0 cached_head=0 cached_tail=0 reserved=3 written=0 closed=false
+  [producerWrite] hd=0 tl=0 cached_head=0 cached_tail=0 reserved=3 written=1 closed=false
+  [producerCommit] hd=0 tl=1 cached_head=0 cached_tail=0 reserved=0 written=0 closed=false
+  [consumerRecv] hd=1 tl=1 cached_head=0 cached_tail=1 reserved=0 written=0 closed=false
   ...
 ```
 
