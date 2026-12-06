@@ -55,9 +55,10 @@ use crate::invariants::{
 };
 
 use crate::ring::ConsumedHead;
+use crate::sync::{AtomicBool, AtomicU64, SlotTracker};
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 // =============================================================================
 // CACHE LINE ALIGNMENT
@@ -187,7 +188,7 @@ pub struct StackRing<T, const N: usize> {
     /// Tail sequence number (written by producer, read by consumer)
     tail: CacheAligned<AtomicU64>,
     /// Producer's cached view of head (avoids cross-core reads)
-    cached_head: UnsafeCell<u64>,
+    cached_head: crate::sync::UnsafeCell<u64>,
     /// Whether the ring is closed. Read by the producer on every `reserve`,
     /// so it shares the producer's block, not the consumer's (#48).
     closed: AtomicBool,
@@ -197,7 +198,7 @@ pub struct StackRing<T, const N: usize> {
     /// Head sequence number (written by consumer, read by producer)
     head: CacheAligned<AtomicU64>,
     /// Consumer's cached view of tail (avoids cross-core reads)
-    cached_tail: UnsafeCell<u64>,
+    cached_tail: crate::sync::UnsafeCell<u64>,
 
     // === DATA BUFFER === from byte 512 (inline, no heap allocation)
     /// The ring buffer storage, embedded directly in the struct.
@@ -206,6 +207,10 @@ pub struct StackRing<T, const N: usize> {
     /// cache line, apart from `cached_tail`, and so vector loads and stores
     /// over the slots don't straddle cache lines (#60, #48).
     buffer: CacheAligned<[UnsafeCell<MaybeUninit<T>>; N]>,
+
+    /// Lets loom see the buffer accesses; zero-sized without the `loom`
+    /// feature (`sync.rs`).
+    slots: SlotTracker,
 }
 
 // Safety: StackRing is Send + Sync as long as T is Send.
@@ -247,19 +252,41 @@ impl<T, const N: usize> StackRing<T, N> {
     /// // 4K slots - fits in L1 cache
     /// let ring: StackRing<u64, 4096> = StackRing::new();
     /// ```
+    #[cfg(not(feature = "loom"))]
     pub const fn new() -> Self {
         // Force evaluation of the compile-time capacity assertion.
         let () = Self::ASSERT_CAPACITY;
 
         Self {
             tail: CacheAligned::new(AtomicU64::new(0)),
-            cached_head: UnsafeCell::new(0),
+            cached_head: crate::sync::UnsafeCell::new(0),
             closed: AtomicBool::new(false),
             head: CacheAligned::new(AtomicU64::new(0)),
-            cached_tail: UnsafeCell::new(0),
+            cached_tail: crate::sync::UnsafeCell::new(0),
             // SAFETY: MaybeUninit<T> does not require initialization
             // This is the standard pattern for const-initializing arrays of MaybeUninit
             buffer: CacheAligned::new(unsafe { MaybeUninit::uninit().assume_init() }),
+            slots: SlotTracker::new(N),
+        }
+    }
+
+    /// Creates a new stack-allocated ring buffer. Not `const` under the
+    /// `loom` feature: loom's atomics have no `const` constructor.
+    #[cfg(feature = "loom")]
+    pub fn new() -> Self {
+        // Force evaluation of the compile-time capacity assertion.
+        let () = Self::ASSERT_CAPACITY;
+
+        Self {
+            tail: CacheAligned::new(AtomicU64::new(0)),
+            cached_head: crate::sync::UnsafeCell::new(0),
+            closed: AtomicBool::new(false),
+            head: CacheAligned::new(AtomicU64::new(0)),
+            cached_tail: crate::sync::UnsafeCell::new(0),
+            // SAFETY: MaybeUninit<T> does not require initialization
+            // This is the standard pattern for const-initializing arrays of MaybeUninit
+            buffer: CacheAligned::new(unsafe { MaybeUninit::uninit().assume_init() }),
+            slots: SlotTracker::new(N),
         }
     }
 
@@ -437,7 +464,7 @@ impl<T, const N: usize> StackRing<T, N> {
         // Fast path: check cached head
         // SAFETY: cached_head is only written by the producer (this code path)
         // (INV-SW-01).
-        let cached_head = *self.cached_head.get();
+        let cached_head = self.cached_head.with(|p| *p);
         // INV-SEQ-04: the premise that makes a stale cached_head safe to use
         // [lean: free_space_stale_conservative].
         crate::invariants::debug_assert_cached_head_bound!(tail, cached_head, N);
@@ -451,7 +478,7 @@ impl<T, const N: usize> StackRing<T, N> {
         // Slow path: refresh cache from consumer's head
         let head = self.head.load(Ordering::Acquire);
         // Safety: only the producer writes cached_head (INV-SW-01).
-        *self.cached_head.get() = head;
+        self.cached_head.with_mut(|p| *p = head);
 
         let space = crate::window::free_space(tail, head, N);
         let take = if space >= n {
@@ -477,6 +504,7 @@ impl<T, const N: usize> StackRing<T, N> {
         // `tail - cached_head ≤ N` (INV-SEQ-04).
         // [lean: write_window_spec, reservation_disjoint, free_space_stale_conservative]
         let (idx, contiguous) = crate::window::write_window(tail, n, N);
+        self.slots.touch(idx, contiguous);
 
         // Safety: idx is masked by N - 1, so idx < N (INV-MEM-02).
         let ptr = self.slot_ptr(idx);
@@ -547,7 +575,7 @@ impl<T, const N: usize> StackRing<T, N> {
 
         // Fast path: check cached tail
         // Safety: only the consumer reads or writes cached_tail (INV-SW-02).
-        let mut cached_tail = *self.cached_tail.get();
+        let mut cached_tail = self.cached_tail.with(|p| *p);
 
         // `cached_tail` can trail `head` (`consume_batch*`, `consume_up_to`
         // and `advance` move `head` without refreshing it), so compare rather
@@ -557,12 +585,13 @@ impl<T, const N: usize> StackRing<T, N> {
             // Slow path: refresh cache from producer's tail
             cached_tail = self.tail.load(Ordering::Acquire);
             // Safety: only the consumer writes cached_tail (INV-SW-02).
-            *self.cached_tail.get() = cached_tail;
+            self.cached_tail.with_mut(|p| *p = cached_tail);
         }
         // `read_window` returns None when `cached_tail <= head`. Otherwise
         // head < cached_tail <= tail, and the window lies in [head, cached_tail)
         // and within the buffer (INV-MEM-02, INV-INIT-01) [lean: read_window_spec].
         let (idx, contiguous) = crate::window::read_window(head, cached_tail, N)?;
+        self.slots.touch(idx, contiguous);
 
         // Safety: idx is masked by N - 1, so idx < N (INV-MEM-02).
         let ptr = self.slot_ptr(idx).cast_const();
@@ -746,6 +775,7 @@ impl<T, const N: usize> StackRing<T, N> {
             // Safety: `idx + len <= N` [lean: read_window_spec], so `idx < N`
             // (INV-MEM-02); this thread is the consumer and `[head, end)` is
             // published, per the caller (INV-INIT-01).
+            self.slots.touch(idx, len);
             let run = unsafe { self.slot_ptr(idx) };
             for k in 0..len {
                 // INV-INIT-01: Verify we're reading from initialized range
@@ -778,8 +808,10 @@ impl<T, const N: usize> Default for StackRing<T, N> {
 impl<T, const N: usize> Drop for StackRing<T, N> {
     fn drop(&mut self) {
         // Drop any items that haven't been consumed
-        let head = *self.head.get_mut();
-        let tail = *self.tail.get_mut();
+        // Loads, not `get_mut`: loom's atomics have no `get_mut`. `&mut self`
+        // already orders them after every other access.
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Relaxed);
 
         let count = crate::window::occupancy(tail, head);
         let mut pos = head;

@@ -3,9 +3,10 @@ use crate::invariants::debug_assert_fifo_count;
 use crate::allocator::{BufferAllocator, HeapAllocator};
 use crate::{Config, Reservation, Ring};
 use crate::registry::{ClaimError, Registry};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use crate::sync::{AtomicBool, AtomicUsize};
+use std::sync::atomic::Ordering;
 #[cfg(debug_assertions)]
-use std::sync::atomic::AtomicU64;
+use crate::sync::AtomicU64;
 use std::cell::Cell;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
@@ -45,7 +46,7 @@ struct ChannelInner<T, A: BufferAllocator = HeapAllocator> {
     rings: Vec<Ring<T, A>>,
     /// Producer count and closed bit in one word (INV-CH-04). Its bit stops
     /// registrations; `closed` below is what `is_closed()` reports.
-    registry: Registry,
+    registry: Registry<AtomicUsize>,
     /// Set by `close()` after every ring is closed, so `is_closed() == true`
     /// means no ring still accepts new writes (INV-CH-04).
     closed: AtomicBool,
@@ -114,7 +115,7 @@ impl<T, A: BufferAllocator + Clone> Channel<T, A> {
         Self {
             inner: Arc::new(ChannelInner {
                 rings,
-                registry: Registry::new(),
+                registry: Registry::from_word(AtomicUsize::new(0)),
                 closed: AtomicBool::new(false),
                 consumer_taken: AtomicBool::new(false),
                 next_start: AtomicUsize::new(0),

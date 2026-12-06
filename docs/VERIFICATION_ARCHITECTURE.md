@@ -36,7 +36,7 @@ flowchart TB
         MIRI["<b>Miri</b><br/>UB, aliasing, data races"]
         DA["<b>debug_assert!</b><br/>11 INV-* macros"]
         ST["<b>stress tests</b><br/>integration_tests.rs"]
-        LOOM["<b>loom</b><br/>every interleaving<br/>of a <i>replica</i> ring"]
+        LOOM["<b>loom</b><br/>bounded interleavings<br/>of the real rings"]
     end
 
     QS -- "traces (ITF)" --> MBT
@@ -68,7 +68,7 @@ Solid arrows mean the tool checks that artifact directly. Dashed arrows mean the
 | **borrow checker** | Can two producers, or two consumers, reach one ring at once? | the public API's signatures | the real code, all programs | proof, of exclusivity only |
 | **compile_fail doctests** | Does each exclusivity rule stay enforced? | programs that must not compile | the real API | regression guard |
 | **Miri** | Does this execution have UB: aliasing, uninitialized reads, data races? | the real code, per test | the real code, the inputs tested | evidence, precise |
-| **loom** | Is there a thread interleaving where the orderings break? | `LoomRing`, a replica built on loom atomics | a model of the code | proof, for a small bound |
+| **loom** | Is there a thread interleaving where the orderings break? | the real `Ring`, `StackRing` and `Channel`, on loom's atomics under the `loom` feature (`src/sync.rs`) | the real code, small rings, up to 2 preemptions | proof, for a small bound |
 | **debug_assert!** | Did an invariant break in this run? | the real code, debug builds | the real code, the runs observed | evidence |
 | **stress tests** | Does it survive many threads and many items? | `Channel` | the real code | evidence |
 | **ringwal-sim** | Does the WAL keep acknowledged commits through faults and crashes? | `ringwal`, with simulated I/O | the WAL layer | evidence, reproducible |
@@ -116,7 +116,7 @@ flowchart LR
     VP["Verus protocol + ring.rs"] -.->|"gap: verifies its own ring,<br/>not the production one"| R
     VA["Verus arith.rs"] -.->|"gap: bodies copied by hand"| R
     LN["Lean ringlean"] -->|"translates the real window.rs;<br/>gap: protocol premises assumed"| R
-    L["loom LoomRing"] -.->|"gap: a replica,<br/>not the real Ring"| R
+    L["loom"] -->|"runs the real Ring;<br/>gap: small bound"| R
     M["Miri"] -->|"runs the real code,<br/>but only tested inputs"| R
 ```
 
@@ -125,7 +125,7 @@ flowchart LR
 | Verus verifies its own exec ring (`ring.rs`, `spsc.rs`), not the production `Ring` | the production code drifts from the verified design | phase 7 (#26): the same Quint traces (`verus/.../tests/mbt.rs`) and a differential property test (`tests/differential.rs`) run on both rings and a model at once. The differential test already found two places the verified ring behaved differently (`consume_up_to`, `reserve`), now aligned. Whether the verified ring replaces production is still open in #26. |
 | `arith.rs` copies `ring.rs` bodies by hand | the two drift apart | review both together; once the exec ring is verified, it calls the verified functions directly. The Lean proofs have no such copy: they are generated from `window.rs`, which `Ring` and `StackRing` call, and `check.sh --check-generated` fails if the generated Lean is stale |
 | Lean proves `window.rs` given its premises (INV-SEQ-01/03/04, INV-MEM-02), not the premises themselves | a premise the ring doesn't actually keep would void a theorem | INV-SEQ-01/03 and INV-MEM-02 are protocol invariants covered by Verus, Quint and MBT. INV-SEQ-04 is checked by Quint (`cachesLag`, `cacheBound`; Verus covers only the lag) and by `debug_assert!` macros, which CI runs in an optimized build with debug assertions on. `// Safety:` comments cite the theorems they use, and `check.sh` checks each citation names a proved theorem |
-| loom tests `LoomRing`, not `Ring` | the replica's orderings differ from the real ones | keep `LoomRing` in sync with `ring.rs`, or run loom on `Ring` via a `cfg(loom)` atomics shim |
+| loom explores small rings (2–4 slots, 3–5 items) and at most 2 preemptions | an ordering bug that needs a longer schedule | `scripts/loom-mutation-check.sh` checks that each Release/Acquire on `tail` and `head` is needed by some test at this bound; Quint covers the protocol unbounded |
 | Miri sees only the executions a test drives | a bug on an untested path | Miri runs targeted repros, and Verus covers the paths no test reaches |
 | Quint compares unbounded integers | wrap-around bugs are invisible to it | Verus `arith.rs` checks the real `u64` arithmetic |
 

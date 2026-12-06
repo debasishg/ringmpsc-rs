@@ -64,9 +64,10 @@ use crate::invariants::debug_assert_fifo_count;
 use std::cell::Cell;
 use std::marker::PhantomData;
 use crate::registry::{ClaimError, Registry};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use crate::sync::{AtomicBool, AtomicUsize};
+use std::sync::atomic::Ordering;
 #[cfg(debug_assertions)]
-use std::sync::atomic::AtomicU64;
+use crate::sync::AtomicU64;
 use thiserror::Error;
 
 // =============================================================================
@@ -126,7 +127,7 @@ pub enum StackChannelError {
 pub struct StackChannel<T, const N: usize, const P: usize> {
     /// Producer count and closed bit in one word (INV-CH-04). Its bit stops
     /// registrations; `closed` below is what `is_closed()` reports.
-    registry: Registry,
+    registry: Registry<AtomicUsize>,
     /// Set by `close()` after every ring is closed (INV-CH-04).
     closed: AtomicBool,
     /// Set while a [`StackConsumer`] exists. At most one can, which is what
@@ -183,12 +184,13 @@ impl<T, const N: usize, const P: usize> StackChannel<T, N, P> {
     /// // 4K slots per ring, max 4 producers
     /// let channel: StackChannel<u64, 4096, 4> = StackChannel::new();
     /// ```
+    #[cfg(not(feature = "loom"))]
     pub const fn new() -> Self {
         // Force evaluation of the compile-time parameter assertions.
         let () = Self::ASSERT_PARAMS;
 
         Self {
-            registry: Registry::new(),
+            registry: Registry::from_word(AtomicUsize::new(0)),
             closed: AtomicBool::new(false),
             consumer_taken: AtomicBool::new(false),
             next_start: AtomicUsize::new(0),
@@ -197,6 +199,23 @@ impl<T, const N: usize, const P: usize> StackChannel<T, N, P> {
             // Initialize P consumption counters (debug only)
             #[cfg(debug_assertions)]
             consumed_counts: [const { AtomicU64::new(0) }; P],
+        }
+    }
+
+    /// Creates a new stack-allocated MPSC channel. Not `const` under the
+    /// `loom` feature: loom's atomics have no `const` constructor.
+    #[cfg(feature = "loom")]
+    pub fn new() -> Self {
+        let () = Self::ASSERT_PARAMS;
+
+        Self {
+            registry: Registry::from_word(AtomicUsize::new(0)),
+            closed: AtomicBool::new(false),
+            consumer_taken: AtomicBool::new(false),
+            next_start: AtomicUsize::new(0),
+            rings: std::array::from_fn(|_| StackRing::new()),
+            #[cfg(debug_assertions)]
+            consumed_counts: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
 

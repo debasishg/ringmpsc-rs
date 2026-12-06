@@ -1,353 +1,320 @@
 //! Loom-based concurrency tests for ringmpsc-rs.
 //!
 //! Run with: `cargo test --features loom --test loom_tests --release`
+//! (add `stack-ring` for the `StackChannel` test).
 //!
-//! Loom exhaustively explores all possible thread interleavings to find
-//! concurrency bugs that might only occur under specific scheduling.
+//! Loom explores the thread interleavings of each test to find concurrency
+//! bugs that only show up under particular schedules.
+//!
+//! Every test here runs the crate's own code. Under the `loom` feature,
+//! `Ring`, `StackRing` and `Channel` use loom's atomics and cells
+//! (`src/sync.rs`), and each ring records its buffer accesses in one loom
+//! cell per slot. Loom panics with a causality violation when the producer
+//! and the consumer touch a slot without a happens-before edge between
+//! them, which is what a missing Release or Acquire on `tail` or `head`
+//! produces (#61). `scripts/loom-mutation-check.sh` weakens those orderings
+//! one at a time and checks that a test here fails.
 
 #![cfg(feature = "loom")]
 
 use loom::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use loom::sync::Arc;
 use loom::thread;
-use std::cell::UnsafeCell;
+use ringmpsc_rs::{Channel, Config};
 
-/// Simplified ring buffer for loom testing.
-/// 
-/// We test the core synchronization protocol in isolation, using a smaller
-/// capacity to keep the state space manageable for loom's exhaustive search.
-struct LoomRing {
-    /// Tail index (written by producer)
-    tail: AtomicU64,
-    /// Head index (written by consumer)  
-    head: AtomicU64,
-    /// Buffer (simplified to just track writes)
-    buffer: UnsafeCell<[u64; 4]>,
-    capacity: usize,
+/// A config with one producer and `2^ring_bits` slots.
+fn one_producer(ring_bits: u8) -> Config {
+    Config::new(ring_bits, 1, false)
 }
 
-unsafe impl Send for LoomRing {}
-unsafe impl Sync for LoomRing {}
-
-impl LoomRing {
-    fn new() -> Self {
-        Self::with_capacity(4)
-    }
-
-    /// A ring using the first `capacity` slots of the buffer. A smaller ring
-    /// fills up in fewer steps, which keeps loom's search small.
-    fn with_capacity(capacity: usize) -> Self {
-        assert!(capacity.is_power_of_two() && capacity <= 4);
-        Self {
-            tail: AtomicU64::new(0),
-            head: AtomicU64::new(0),
-            buffer: UnsafeCell::new([0; 4]),
-            capacity,
-        }
-    }
-
-    /// `len()` as `Ring::len` computes it: the same loads and orderings as
-    /// `occupancy_snapshot` in `src/ring.rs`. Keep the two in sync.
-    fn len(&self) -> u64 {
-        loop {
-            let h1 = self.head.load(Ordering::Acquire);
-            let t = self.tail.load(Ordering::Acquire);
-            let h2 = self.head.load(Ordering::Relaxed);
-            if h1 == h2 {
-                return t.wrapping_sub(h1);
-            }
-        }
-    }
-
-    fn mask(&self) -> usize {
-        self.capacity - 1
-    }
-
-    /// Producer: try to push a value
-    fn push(&self, value: u64) -> bool {
-        let tail = self.tail.load(Ordering::Relaxed);
-        let head = self.head.load(Ordering::Acquire);
-        
-        let space = self.capacity.saturating_sub((tail - head) as usize);
-        if space == 0 {
-            return false;
-        }
-
-        let idx = (tail as usize) & self.mask();
-        
-        // SAFETY: We verified space > 0, so this slot is available
-        unsafe {
-            (*self.buffer.get())[idx] = value;
-        }
-        
-        // Release: publishes the write to consumer
-        self.tail.store(tail + 1, Ordering::Release);
-        true
-    }
-
-    /// Consumer: try to pop a value
-    fn pop(&self) -> Option<u64> {
-        let head = self.head.load(Ordering::Relaxed);
-        let tail = self.tail.load(Ordering::Acquire);
-        
-        if head == tail {
-            return None;
-        }
-
-        let idx = (head as usize) & self.mask();
-        
-        // SAFETY: We verified tail > head, so this slot has data
-        let value = unsafe { (*self.buffer.get())[idx] };
-        
-        // Release: publishes consumption to producer
-        self.head.store(head + 1, Ordering::Release);
-        Some(value)
-    }
+/// Runs `f` under loom with at most `bound` preemptions. The bound keeps
+/// the spin-and-yield loops below from blowing up the search; 2 is enough
+/// for every ordering the mutation check removes.
+fn model_bounded(bound: usize, f: impl Fn() + Sync + Send + 'static) {
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(bound);
+    builder.check(f);
 }
 
-/// Test basic SPSC push/pop with loom's exhaustive interleaving exploration.
+// =============================================================================
+// SPSC on the real `Ring`, through `Channel` (INV-SW-01/02, INV-ORD-01..03,
+// INV-INIT-01)
+// =============================================================================
+
+/// One producer and the consumer, `Box<u64>` items, capacity 2, three items,
+/// so the third goes into slot 0 again after the consumer frees it. The
+/// items arrive once each and in order. Loom reports a race on the buffer if
+/// a commit isn't Release, the consumer's `tail` load isn't Acquire, the
+/// consumer's `head` store isn't Release, or the producer's `head` refresh
+/// isn't Acquire.
 #[test]
-fn loom_spsc_basic() {
-    loom::model(|| {
-        let ring = Arc::new(LoomRing::new());
-        let ring2 = Arc::clone(&ring);
+fn loom_spsc_box_across_the_wrap() {
+    model_bounded(2, || {
+        const ITEMS: u64 = 3;
+        let channel = Channel::<Box<u64>>::new(one_producer(1));
+        let producer = channel.register().expect("one producer");
 
-        // Producer thread
-        let producer = thread::spawn(move || {
-            ring2.push(42);
-            ring2.push(43);
-        });
-
-        // Consumer thread
-        let consumer = thread::spawn(move || {
-            let mut received = Vec::new();
-            // Try multiple times since producer might not have pushed yet
-            for _ in 0..10 {
-                if let Some(v) = ring.pop() {
-                    received.push(v);
+        let sender = thread::spawn(move || {
+            for i in 0..ITEMS {
+                while !producer.push(Box::new(i)) {
+                    thread::yield_now();
                 }
-                if received.len() == 2 {
-                    break;
-                }
-                loom::thread::yield_now();
             }
-            received
         });
 
-        producer.join().unwrap();
-        let received = consumer.join().unwrap();
-        
-        // Verify FIFO order if we received anything
-        if received.len() >= 2 {
-            assert_eq!(received[0], 42);
-            assert_eq!(received[1], 43);
+        let mut consumer = channel.consumer().expect("one consumer");
+        let mut received = Vec::new();
+        while (received.len() as u64) < ITEMS {
+            if consumer.consume_all_owned(|item| received.push(*item)) == 0 {
+                thread::yield_now();
+            }
         }
+        sender.join().expect("producer thread");
+        assert_eq!(received, (0..ITEMS).collect::<Vec<_>>());
     });
 }
 
-/// Test that producer blocks when ring is full.
+/// Partial reservations (INV-RES-01): capacity 4, and the producer writes 5
+/// items with `reserve(3)`, looping as `CLAUDE.md` says to, while the
+/// consumer drains. A reservation can end at the end of the buffer and
+/// hold fewer than 3 slots; it must never overlap slots the consumer holds.
 #[test]
-fn loom_spsc_full_ring() {
-    loom::model(|| {
-        let ring = Arc::new(LoomRing::new());
-        let ring2 = Arc::clone(&ring);
+fn loom_partial_reservations() {
+    model_bounded(2, || {
+        const ITEMS: u64 = 5;
+        let channel = Channel::<u64>::new(one_producer(2));
+        let mut producer = channel.register().expect("one producer");
 
-        // Fill the ring (capacity = 4)
-        assert!(ring.push(1));
-        assert!(ring.push(2));
-        assert!(ring.push(3));
-        assert!(ring.push(4));
-        
-        // Should fail - ring is full
-        assert!(!ring.push(5));
-
-        // Consumer frees one slot
-        let consumer = thread::spawn(move || {
-            ring2.pop()
-        });
-
-        let value = consumer.join().unwrap();
-        assert_eq!(value, Some(1));
-        
-        // Now producer can push
-        assert!(ring.push(5));
-    });
-}
-
-/// Test concurrent producer and consumer with multiple items.
-#[test]
-fn loom_spsc_concurrent() {
-    loom::model(|| {
-        let ring = Arc::new(LoomRing::new());
-        let ring_producer = Arc::clone(&ring);
-        let ring_consumer = Arc::clone(&ring);
-
-        let sent = Arc::new(AtomicUsize::new(0));
-        let received = Arc::new(AtomicUsize::new(0));
-        
-        let sent_clone = Arc::clone(&sent);
-        let received_clone = Arc::clone(&received);
-
-        // Producer: send 2 items
-        let producer = thread::spawn(move || {
-            if ring_producer.push(100) {
-                sent_clone.fetch_add(1, Ordering::SeqCst);
-            }
-            if ring_producer.push(200) {
-                sent_clone.fetch_add(1, Ordering::SeqCst);
-            }
-        });
-
-        // Consumer: receive items
-        let consumer = thread::spawn(move || {
-            for _ in 0..4 {
-                if ring_consumer.pop().is_some() {
-                    received_clone.fetch_add(1, Ordering::SeqCst);
+        let sender = thread::spawn(move || {
+            let mut items = 0..ITEMS;
+            let mut remaining = ITEMS as usize;
+            while remaining > 0 {
+                if let Some(mut r) = producer.reserve(remaining.min(3)) {
+                    r.extend(items.by_ref());
+                    remaining -= r.commit();
+                } else {
+                    thread::yield_now();
                 }
-                loom::thread::yield_now();
             }
         });
 
-        producer.join().unwrap();
-        consumer.join().unwrap();
-
-        // Received should not exceed sent
-        let s = sent.load(Ordering::SeqCst);
-        let r = received.load(Ordering::SeqCst);
-        assert!(r <= s, "received {} but only sent {}", r, s);
+        let mut consumer = channel.consumer().expect("one consumer");
+        let mut received = Vec::new();
+        while (received.len() as u64) < ITEMS {
+            if consumer.consume_all(|&item| received.push(item)) == 0 {
+                thread::yield_now();
+            }
+        }
+        sender.join().expect("producer thread");
+        assert_eq!(received, (0..ITEMS).collect::<Vec<_>>());
     });
 }
 
-/// Test the cached sequence number optimization pattern.
-/// This verifies our fast-path/slow-path cache refresh is correct.
+/// Batch `send` takes as many slots as are free (`reserve_up_to`, #50):
+/// capacity 2, 3 items sent in one batch while the consumer drains.
 #[test]
-fn loom_cached_sequence_pattern() {
-    loom::model(|| {
-        let tail = Arc::new(AtomicU64::new(0));
-        let head = Arc::new(AtomicU64::new(0));
-        
-        // Simulated cached values (would be UnsafeCell in real code)
-        let cached_head = Arc::new(AtomicU64::new(0));
-        let cached_tail = Arc::new(AtomicU64::new(0));
+fn loom_batch_send_partial() {
+    model_bounded(2, || {
+        const ITEMS: u64 = 3;
+        let channel = Channel::<u64>::new(one_producer(1));
+        let producer = channel.register().expect("one producer");
 
-        let tail_p = Arc::clone(&tail);
-        let head_p = Arc::clone(&head);
-        let cached_head_p = Arc::clone(&cached_head);
-
-        let tail_c = Arc::clone(&tail);
-        let head_c = Arc::clone(&head);
-        let cached_tail_c = Arc::clone(&cached_tail);
-
-        // Producer: uses cached_head, refreshes from head when needed
-        let producer = thread::spawn(move || {
-            let t = tail_p.load(Ordering::Relaxed);
-            
-            // Fast path: check cache
-            let ch = cached_head_p.load(Ordering::Relaxed);
-            let space = 4usize.saturating_sub((t.wrapping_sub(ch)) as usize);
-            
-            if space == 0 {
-                // Slow path: refresh cache
-                let h = head_p.load(Ordering::Acquire);
-                cached_head_p.store(h, Ordering::Relaxed);
+        let sender = thread::spawn(move || {
+            let items: Vec<u64> = (0..ITEMS).collect();
+            let mut sent = 0;
+            while sent < items.len() {
+                let n = producer.send(&items[sent..]);
+                if n == 0 {
+                    thread::yield_now();
+                }
+                sent += n;
             }
-            
-            // Publish write
-            tail_p.store(t + 1, Ordering::Release);
         });
 
-        // Consumer: uses cached_tail, refreshes from tail when needed  
-        let consumer = thread::spawn(move || {
-            let h = head_c.load(Ordering::Relaxed);
-            
-            // Fast path: check cache
-            let ct = cached_tail_c.load(Ordering::Relaxed);
-            let avail = ct.wrapping_sub(h) as usize;
-            
-            if avail == 0 {
-                // Slow path: refresh cache
-                let t = tail_c.load(Ordering::Acquire);
-                cached_tail_c.store(t, Ordering::Relaxed);
+        let mut consumer = channel.consumer().expect("one consumer");
+        let mut received = Vec::new();
+        while (received.len() as u64) < ITEMS {
+            if consumer.consume_all(|&item| received.push(item)) == 0 {
+                thread::yield_now();
             }
-            
-            // Publish consumption
-            head_c.store(h + 1, Ordering::Release);
-        });
-
-        producer.join().unwrap();
-        consumer.join().unwrap();
-        
-        // Both should have advanced by 1
-        assert_eq!(tail.load(Ordering::SeqCst), 1);
-        assert_eq!(head.load(Ordering::SeqCst), 1);
+        }
+        sender.join().expect("producer thread");
+        assert_eq!(received, (0..ITEMS).collect::<Vec<_>>());
     });
 }
 
-/// `len()` from a third thread, while a producer and a consumer both move.
-///
-/// A 2-slot ring with 3 items makes the producer wait for the consumer, so
-/// `head` and `tail` both advance while the observer reads them. In every
-/// explored interleaving, `len()` must be a consistent snapshot: never an old
-/// `tail` with a newer `head` (wraps to about 2^64), never a new `tail` with an
-/// old `head` (more than the capacity).
+/// `close()` racing pushes (INV-CH-04, #45). Every push that returned
+/// `true` is delivered once, in order, and no push succeeds once the
+/// producer has seen the ring closed. The consumer drains while the close
+/// races, and once more after both threads are done.
+#[test]
+fn loom_close_races_push() {
+    model_bounded(2, || {
+        let channel = Channel::<Box<u64>>::new(one_producer(1));
+        let producer = channel.register().expect("one producer");
+
+        let sender = thread::spawn(move || {
+            let mut pushed = Vec::new();
+            for i in 0..2 {
+                if producer.push(Box::new(i)) {
+                    pushed.push(i);
+                } else {
+                    assert!(producer.is_closed(), "push failed on an empty ring");
+                }
+            }
+            assert!(!producer.is_closed() || !producer.push(Box::new(9)), "a push succeeded after close");
+            pushed
+        });
+
+        let closer = {
+            let channel = channel.clone();
+            thread::spawn(move || channel.close())
+        };
+
+        let mut consumer = channel.consumer().expect("one consumer");
+        let mut received = Vec::new();
+        consumer.consume_all_owned(|item| received.push(*item));
+
+        let pushed = sender.join().expect("producer thread");
+        closer.join().expect("closer thread");
+        consumer.consume_all_owned(|item| received.push(*item));
+        assert!(channel.is_closed());
+        assert_eq!(received, pushed, "every successful push arrives once, in order");
+    });
+}
+
+/// `len()` from a third thread while the producer and consumer run is a
+/// consistent snapshot: never an old `tail` with a newer `head` (wraps to
+/// about 2^64), never a new `tail` with an old `head` (more than the
+/// capacity).
 ///
 /// The observer is a spawned thread, not the model's main thread: with the
 /// loads on the main thread, loom never interleaved them with the other two
 /// threads, and the test passed even with the old, broken `len()`.
-///
-/// Preemptions are bounded at 2 so the test runs in seconds; unbounded, it
-/// did not finish within 10 minutes. A bound of 1 already finds both bad
-/// pairings in the old `len()`.
 #[test]
 fn loom_len_snapshot_from_observer() {
-    let mut builder = loom::model::Builder::new();
-    builder.preemption_bound = Some(2);
-    builder.check(|| {
-        const CAPACITY: u64 = 2;
+    model_bounded(2, || {
+        const CAPACITY: usize = 2;
         const ITEMS: u64 = 3;
-        let ring = Arc::new(LoomRing::with_capacity(CAPACITY as usize));
-        let producer_ring = Arc::clone(&ring);
-        let consumer_ring = Arc::clone(&ring);
+        let channel = Channel::<u64>::new(one_producer(1));
+        let producer = channel.register().expect("one producer");
 
-        let producer = thread::spawn(move || {
-            let mut sent = 0;
+        let sender = thread::spawn(move || {
             // Bounded retries keep loom's search finite.
+            let mut sent = 0;
             for _ in 0..8 {
                 if sent == ITEMS {
                     break;
                 }
-                if producer_ring.push(sent) {
+                if producer.push(sent) {
                     sent += 1;
                 } else {
-                    loom::thread::yield_now();
+                    thread::yield_now();
                 }
             }
         });
 
-        let consumer = thread::spawn(move || {
-            let mut received = 0;
-            for _ in 0..8 {
-                if received == ITEMS {
-                    break;
+        let receiver = {
+            let channel = channel.clone();
+            thread::spawn(move || {
+                let mut consumer = channel.consumer().expect("one consumer");
+                let mut received = 0;
+                for _ in 0..8 {
+                    if received == ITEMS {
+                        break;
+                    }
+                    let n = consumer.consume_all_up_to(1, |_| {});
+                    if n == 0 {
+                        thread::yield_now();
+                    }
+                    received += n as u64;
                 }
-                if consumer_ring.pop().is_some() {
-                    received += 1;
-                } else {
-                    loom::thread::yield_now();
-                }
-            }
-        });
+            })
+        };
 
-        let observer = thread::spawn(move || {
-            for _ in 0..2 {
-                let len = ring.len();
-                assert!(len <= CAPACITY, "len() = {len} > capacity {CAPACITY}");
-            }
-        });
+        let observer = {
+            let channel = channel.clone();
+            thread::spawn(move || {
+                let ring = channel.get_ring(0).expect("ring 0");
+                for _ in 0..2 {
+                    let len = ring.len();
+                    assert!(len <= CAPACITY, "len() = {len} > capacity {CAPACITY}");
+                }
+            })
+        };
 
         observer.join().expect("observer: len() out of range");
-        producer.join().expect("producer panicked");
-        consumer.join().expect("consumer panicked");
+        sender.join().expect("producer thread");
+        receiver.join().expect("consumer thread");
+    });
+}
+
+// =============================================================================
+// Commit, then the wake flag (INV-CH-06), as `ringmpsc-stream` does it
+// =============================================================================
+
+/// The stream's sender commits and then asks `producer_should_wake()`; its
+/// receiver sets the flag and then rechecks the rings before it parks. With
+/// the real ring's `tail` and the real `wake_flag()`, either the recheck
+/// finds the item or the producer wakes the consumer.
+#[test]
+fn loom_commit_then_wake_flag_on_the_real_ring() {
+    model_bounded(3, || {
+        let channel = Channel::<u64>::new(one_producer(1));
+        let producer = channel.register().expect("one producer");
+        let (flag, mut wake) = ringmpsc_rs::wake_flag();
+
+        let sender = thread::spawn(move || {
+            assert!(producer.push(7), "an empty ring takes the item");
+            flag.producer_should_wake()
+        });
+
+        let mut consumer = channel.consumer().expect("one consumer");
+        wake.consumer_will_park();
+        let recheck_found = consumer.consume_all(|_| {}) > 0;
+
+        let woke = sender.join().expect("producer thread");
+        assert!(
+            recheck_found || woke,
+            "lost wake-up: the recheck missed the commit and the producer didn't wake"
+        );
+    });
+}
+
+// =============================================================================
+// `StackRing`, through `StackChannel`
+// =============================================================================
+
+/// As `loom_spsc_box_across_the_wrap`, on the stack ring.
+#[cfg(feature = "stack-ring")]
+#[test]
+fn loom_stack_spsc_box_across_the_wrap() {
+    model_bounded(2, || {
+        const ITEMS: u64 = 3;
+        let channel = Arc::new(ringmpsc_rs::StackChannel::<Box<u64>, 2, 1>::new());
+
+        let sender = {
+            let channel = Arc::clone(&channel);
+            thread::spawn(move || {
+                let producer = channel.register().expect("one producer");
+                for i in 0..ITEMS {
+                    while !producer.push(Box::new(i)) {
+                        thread::yield_now();
+                    }
+                }
+            })
+        };
+
+        let mut consumer = channel.consumer().expect("one consumer");
+        let mut received = Vec::new();
+        while (received.len() as u64) < ITEMS {
+            if consumer.consume_all_owned(|item| received.push(*item)) == 0 {
+                thread::yield_now();
+            }
+        }
+        drop(consumer);
+        sender.join().expect("producer thread");
+        assert_eq!(received, (0..ITEMS).collect::<Vec<_>>());
     });
 }
 
