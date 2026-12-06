@@ -22,7 +22,7 @@ The Quint model uses unbounded `int` instead of modeling wrap-around arithmetic 
 
 1. **Invariants don't depend on overflow** - Bounded count and monotonicity hold regardless of number representation
 2. **Finite state space** - the model checker explores states bounded by `MAX_ITEMS` anyway
-3. **Separation of concerns** - Wrap-around correctness is tested empirically via Loom
+3. **Separation of concerns** - Wrap-around correctness is covered elsewhere: Lean proves `window.rs`'s index arithmetic, and Verus checks the real `u64` arithmetic
 
 ### Liveness Lives in a Separate Module
 
@@ -34,8 +34,10 @@ The Quint model uses unbounded `int` instead of modeling wrap-around arithmetic 
 
 ```
 temporal eventuallyConsumed =
-    consumerFair.implies((items_produced == MAX_ITEMS).leadsTo(hd == tl))
+    consumerFair.implies(producerDone.leadsTo(hd == tl))
 ```
+
+`producerProgress` ("a producer waiting on a stale `cached_head` gets space, unless the ring is closed") assumes fairness for both the consumer's drain and a one-slot `reserve`. Without either assumption, TLC finds a counterexample.
 
 This is stronger than what the retired TLA+ setup ever checked: there, `EventuallyConsumed` was commented out of the TLC configuration ("requires fairness assumptions") and the behavior spec declared no fairness, so the property had never actually been verified. Removing the fairness antecedent reproduces the expected counterexample; with it, TLC verifies the property over the complete state space.
 
@@ -43,11 +45,14 @@ This is stronger than what the retired TLA+ setup ever checked: there, `Eventual
 
 | Quint Action | Rust Function | Spec Invariant |
 |--------------|---------------|----------------|
-| `producerReserveFast` | `ring.rs: reserve()` fast path | INV-ORD-01 |
-| `producerRefreshCache` | `ring.rs: reserve()` slow path | INV-SW-01 |
-| `producerWrite` | `ring.rs: commit_internal()` | INV-SEQ-01, INV-ORD-01 |
-| `consumerRefreshCache` | `ring.rs: consume_batch()` slow path | INV-SW-02 |
-| `consumerAdvance` | `ring.rs: advance()`, `consume_batch()` | INV-SEQ-01, INV-ORD-02 |
+| `producerReserve(n, partial)` | `ring.rs: reserve_impl()` (`reserve`, `reserve_up_to`) | INV-SEQ-01/04, INV-RES-01 |
+| `producerWrite` | `Reservation::push` | INV-INIT-01 |
+| `producerCommit` | `Reservation::commit` → `commit_internal()` | INV-ORD-01 |
+| `close` | `Ring::close` | INV-CH-04 |
+| `consumerRecv(k)` | `Ring::recv` (`readable()` + `advance()`) | INV-ORD-02, #17 |
+| `consumerDrain(max)` | `consume_up_to()` / `consume_batch()` | INV-ORD-02 |
+
+`stepLateClose` is `step` with `close` allowed only after half the items are written. Only the MBT traces use it; model checking uses `step`.
 
 ## Installing Quint
 
@@ -84,17 +89,18 @@ quint run RingSPSC.qnt --main=RingSPSC --max-steps=100
 # Simulation with invariant checking
 quint run RingSPSC.qnt --main=RingSPSC --invariant=safetyInvariant
 
-# Run the 18 embedded tests. Their names carry a `Test` suffix because
+# Run the 10 embedded tests. Their names carry a `Test` suffix because
 # `quint test`'s default --match only selects names containing "Test".
 quint test RingSPSC.qnt --main=RingSPSC
 
 # Exhaustive safety checking via TLC backend (requires JDK 21+, see .java-version)
-# Explores ALL reachable states — 955 states for default parameters.
+# Explores ALL reachable states — about 4,000 for default parameters.
+# safetyInvariant includes noDeadlock.
 quint verify RingSPSC.qnt --main=RingSPSC --invariant=safetyInvariant --backend=tlc
-quint verify RingSPSC.qnt --main=RingSPSC --invariant=noDeadlock --backend=tlc
 
 # Exhaustive liveness checking (requires Quint ≥ 0.32.0, JDK 21+)
 quint verify RingSPSCLiveness.qnt --main=RingSPSCLiveness --temporal=eventuallyConsumed --backend=tlc
+quint verify RingSPSCLiveness.qnt --main=RingSPSCLiveness --temporal=producerProgress --backend=tlc
 
 # Symbolic model checking via Apalache backend (requires JDK 21+)
 # Complementary to TLC — works well at larger parameter values.
@@ -137,8 +143,7 @@ Both backends use the same `.qnt` specs as input. Use them together for compleme
 
 **Tradeoffs:**
 - Larger values → more thorough checking, exponentially more states
-- `CAPACITY=4, MAX_ITEMS=8` checks 955 states in under a second
-- `CAPACITY=8, MAX_ITEMS=16` checks ~100K states in minutes
+- `CAPACITY=4, MAX_ITEMS=8` checks about 4,000 states in under a second
 
 ## Model-Based Testing
 

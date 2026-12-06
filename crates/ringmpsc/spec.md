@@ -321,7 +321,7 @@ consumer: flag = 1;          fence(SeqCst);  recheck rings;  park
 | INV-INIT-03 | Structural (borrow checker) | N/A (structural) |
 | INV-SW-* | [tests/loom_tests.rs](tests/loom_tests.rs) on the real `Ring`, `StackRing` and `Channel` (`src/sync.rs`; interleavings up to 2 preemptions): a wrap test per consume path (`consume_all`, `_owned`, `_up_to`, `_up_to_owned`, `recv`; on `StackChannel` also `peek`/`advance`), partial reservations, partial batch `send`, `close` racing push, `len()` and `is_empty()` from an observer thread, a drain after the producer closes its ring. Each ring records its buffer accesses in one loom cell per slot, so loom reports two sides touching a slot without a happens-before edge | N/A (checked by loom) |
 | INV-ORD-* | The same loom tests. `scripts/loom-mutation-check.sh` weakens each Release/Acquire on `tail` and `head` in `ring.rs` and `stack_ring.rs`, and on the rings' and channels' `closed` flags, to Relaxed, one at a time (29), and fails unless the loom test named for it reports a causality violation or fails its own assertion | N/A (checked by loom) |
-| INV-RES-01 | `prop_partial_reservation`; #50 tests (`send_*`, `reserve_is_still_all_or_nothing`, `miri_*_send_larger_than_free_space_across_the_wrap`) | `invariants.rs` → `ring.rs`, `stack_channel.rs` (`debug_assert_reservation_progress!` in batch `send`) |
+| INV-RES-01 | [tla/RingSPSC.qnt](tla/RingSPSC.qnt) (`reservationContiguous`, `writtenWithinReservation`, `reservationDisjoint`); `prop_partial_reservation`; #50 tests (`send_*`, `reserve_is_still_all_or_nothing`, `miri_*_send_larger_than_free_space_across_the_wrap`) | `invariants.rs` → `ring.rs`, `stack_channel.rs` (`debug_assert_reservation_progress!` in batch `send`) |
 | INV-RES-02 | Structural (Drop impl) | N/A (structural) |
 | INV-RES-03 | [tests/miri_tests.rs](tests/miri_tests.rs) | `invariants.rs` → `reservation.rs` |
 | INV-DROP-01 | [tests/miri_tests.rs](tests/miri_tests.rs) + manual review | `invariants.rs` → `ring.rs`, `stack_ring.rs` `Drop` impls |
@@ -333,10 +333,10 @@ consumer: flag = 1;          fence(SeqCst);  recheck rings;  park
 | INV-CH-06 | [tests/loom_tests.rs](tests/loom_tests.rs) (`loom_wake_flag_no_lost_wakeup`, `loom_wake_flag_no_lost_wakeup_after_clear`, on the real `WakeFlagImpl`); `ringmpsc-stream` `test_no_lost_wakeup_without_timer` | `invariants.rs` → `wake.rs` (`debug_assert_wake_flag_owned!`: the word still holds what the consumer last stored, so nothing else wrote it) |
 | INV-CH-05 | [tests/loom_tests.rs](tests/loom_tests.rs) (`loom_gate_section_before_close_is_drained`, on the real gates), `gate.rs` unit tests | `invariants.rs` → `gate.rs` |
 | INV-CH-04 | [tests/loom_tests.rs](tests/loom_tests.rs) (`loom_register_vs_close`, `loom_register_never_exceeds_max`, on the real `Registry`; `loom_channel_closed_after_its_rings` and its stack twin, on the real channels), [tests/close_register_tests.rs](tests/close_register_tests.rs) | `invariants.rs` → `registry.rs` |
-| INV-MEM-04 | `unsafe trait` contract, [tla/RingSPSC.qnt](tla/RingSPSC.qnt) (`allocatorCapacityCorrect`) | N/A (proof obligation on implementor) |
+| INV-MEM-04 | `unsafe trait` contract | N/A (proof obligation on implementor) |
 | INV-NUMA-02 | Non-Linux fallback path | `invariants.rs` → `numa.rs` non-Linux `allocate()` |
-| INV-ALLOC-01 | [tests/allocator_tests.rs](tests/allocator_tests.rs), [tla/RingSPSC.qnt](tla/RingSPSC.qnt) (`alignmentGuarantee`) | `allocator.rs` → `AlignedAllocator::allocate()` |
-| INV-ALLOC-02 | Compile-time `size_of`, [tla/RingSPSC.qnt](tla/RingSPSC.qnt) (`zeroOverheadDefault`) | N/A (ZST structural) |
+| INV-ALLOC-01 | [tests/allocator_tests.rs](tests/allocator_tests.rs) | `allocator.rs` → `AlignedAllocator::allocate()` |
+| INV-ALLOC-02 | Compile-time `size_of` | N/A (ZST structural) |
 | INV-INIT-01 | [tla/RingSPSC.qnt](tla/RingSPSC.qnt) (`initializedRange`), [tests/miri_tests.rs](tests/miri_tests.rs) | `invariants.rs` → `ring.rs`, `stack_ring.rs` |
 
 ---
@@ -347,43 +347,55 @@ The lock-free protocol is formally specified in [Quint](https://quint-lang.org/)
 
 **Location**: [tla/RingSPSC.qnt](tla/RingSPSC.qnt) (safety), [tla/RingSPSCLiveness.qnt](tla/RingSPSCLiveness.qnt) (liveness)
 
+### What the Model Covers
+
+One producer and one consumer on one ring, step by step as the code runs (#63):
+
+- The producer **reserves** a window (`reserve`, or the crate-internal `reserve_up_to` for a partial reservation), **writes** slots into it one at a time, and **commits** what it wrote. A reservation may hold fewer slots than asked for: it stops at the end of the buffer, and a partial one takes what is free. Space is checked against `cached_head` first, and `head` is reloaded only when that shows too little.
+- The consumer reads two ways: **`recv`** (`readable` + `advance`) reads by `cached_tail` and reloads `tail` only when the cache shows nothing past `head`; **`consume_up_to`** / `consume_batch` load `tail` directly and leave `cached_tail` alone, so it can trail `head`. That is the state behind #17, and a `readable` that subtracted instead of comparing (the bug) fails `safetyInvariant` in four steps.
+- **`close`** stops new reservations; one made before the close still commits.
+
+Not covered here: `u64` wrap (see below), several producers, the registry, and the `WakeFlag` handshake (#63's second module).
+
 ### Invariant Mapping
 
 | Spec Invariant | Quint Element | Description |
 |----------------|---------------|-------------|
-| INV-SEQ-01 | `boundedCount` | `(tl - hd) <= CAPACITY` |
-| INV-SEQ-02 | Action constraints | Tail/head only increase (monotonic) |
-| INV-ORD-01 | `producerWrite` | Release store publishes writes |
-| INV-ORD-02 | `consumerRefreshCache`, `consumerAdvance` | Acquire load synchronizes reads |
-| INV-ORD-03 | `happensBefore` | `hd <= tl` (consumer never reads ahead) |
-| INV-SW-01 | Structural | Producer actions only modify `tl`, `cached_head` |
-| INV-SW-02 | Structural | Consumer actions only modify `hd`, `cached_tail` |
-| INV-MEM-04 | `allocatorCapacityCorrect` | `buffer_capacity == CAPACITY` (allocator contract) |
-| INV-ALLOC-01 | `alignmentGuarantee` | `buffer_aligned` flag (structural in Rust) |
-| INV-ALLOC-02 | `zeroOverheadDefault` | `allocator_zst` flag (structural in Rust) |
-| INV-INIT-01 | `initializedRange` | `initialized` set tracks slot init state |
-| Liveness | `eventuallyConsumed` | All produced items are eventually consumed (under weak fairness) |
+| INV-SEQ-01 | `boundedCount`, `reservationDisjoint` | `hd <= tl <= hd + CAPACITY`; the reservation never overlaps unconsumed items |
+| INV-SEQ-02 | Action constraints | `hd`/`tl` only increase |
+| INV-SEQ-04 | `cachesLag`, `cacheBound` | Caches lag the real cursors; `tl + reserved - cached_head <= CAPACITY` |
+| INV-ORD-01/02 | `producerCommit`, `consumerRecv`, `consumerDrain`, the reserve slow path | Each step reads at most one variable the other side writes, as one atomic load does |
+| INV-ORD-03 | `happensBefore` | `hd <= tl` |
+| INV-RES-01 | `reservationContiguous`, `writtenWithinReservation` | One contiguous run; writes stay inside it |
+| INV-INIT-01 | `initializedRange` | Live slots are exactly `[hd, tl + written)` |
+| INV-CH-04 (ring) | `closedNoNewReservations` | After `close`, at most what was reserved before it is published |
+| — | `noDeadlock` | Some state-changing step is enabled, or the run is over |
+| Liveness | `eventuallyConsumed`, `producerProgress` | A finished producer's items are all consumed; a producer waiting on a stale `cached_head` gets space (each under the fairness it states) |
+
+All invariants are conjuncts of `safetyInvariant`.
 
 ### Refinement Mapping (Quint → Rust)
 
 | Quint Action | Rust Function |
 |--------------|---------------|
-| `producerReserveFast` | `ring.rs: reserve()` fast path |
-| `producerRefreshCache` | `ring.rs: reserve()` slow path (Acquire load) |
-| `producerWrite` | `ring.rs: commit_internal()` |
-| `consumerRefreshCache` | `ring.rs: consume_batch()` slow path |
-| `consumerAdvance` | `ring.rs: advance()` |
+| `producerReserve(n, partial)` | `ring.rs: reserve_impl()` (`reserve`, `reserve_up_to`): fast path, slow path, `None` |
+| `producerWrite` | `Reservation::push` |
+| `producerCommit` | `Reservation::commit` → `commit_internal()` (Release store of `tail`) |
+| `close` | `Ring::close` |
+| `consumerRecv(k)` | `Ring::recv`: `readable()` (cache, or reload `tail`), then `advance()` |
+| `consumerDrain(max)` | `consume_up_to()` / `consume_batch()` |
 
 ### Running the Model Checker
 
 ```bash
 cd crates/ringmpsc/tla
 
-# Exhaustive safety checking via TLC (955 states, requires Quint ≥ 0.31.0, JDK 21+)
+# Exhaustive safety checking via TLC (about 4,000 states, requires Quint ≥ 0.31.0, JDK 21+)
 quint verify RingSPSC.qnt --main=RingSPSC --invariant=safetyInvariant --backend=tlc
 
 # Exhaustive liveness checking via TLC (requires Quint ≥ 0.32.0, JDK 21+)
 quint verify RingSPSCLiveness.qnt --main=RingSPSCLiveness --temporal=eventuallyConsumed --backend=tlc
+quint verify RingSPSCLiveness.qnt --main=RingSPSCLiveness --temporal=producerProgress --backend=tlc
 
 # Symbolic model checking via Apalache (complementary, requires JDK 21+)
 quint verify RingSPSC.qnt --main=RingSPSC --invariant=safetyInvariant
@@ -396,7 +408,7 @@ See [tla/README.md](tla/README.md) for prerequisites and detailed instructions.
 The Quint spec uses unbounded `int` instead of `u64` wrap-around because:
 1. Invariants (bounded count, monotonicity) don't depend on overflow behavior
 2. The model checker's state space is bounded by `MAX_ITEMS` anyway
-3. Wrap-around correctness is a separate concern tested via Loom
+3. Wrap-around correctness is a separate concern: the index arithmetic is proved in Lean (`window.rs`) and Verus checks the real `u64` arithmetic
 
 At 10 billion msg/sec, `u64` wrap-around takes ~58 years—practically infinite.
 
@@ -419,28 +431,22 @@ cargo test -p ringmpsc-rs --test property_tests --features stack-ring --release
 
 ### Quint Model-Based Testing
 
-The [tests/quint_mbt.rs](tests/quint_mbt.rs) driver replays traces generated from [tla/RingSPSC.qnt](tla/RingSPSC.qnt) against the real `Ring<T>`. Independently, the spec embeds 18 `run` scenarios executed by `quint test` (their names carry a `Test` suffix because `quint test`'s default `--match` only selects names containing "Test"):
+The [tests/quint_mbt.rs](tests/quint_mbt.rs) driver replays traces generated from [tla/RingSPSC.qnt](tla/RingSPSC.qnt) against a real one-producer `Channel<u64>`, so a reservation stays open across steps while the consumer acts. It checks each reservation's length, every `recv` window and `consume_up_to` count, the `closed` flag, and FIFO order of values. Two of its three runs use `stepLateClose`, which closes only after half the items are written, so traces spend longer on an open ring.
+
+Independently, the spec embeds 10 `run` scenarios executed by `quint test` (their names carry a `Test` suffix because `quint test`'s default `--match` only selects names containing "Test"):
 
 | Embedded Quint Test | Description |
 |---------------------|-------------|
-| `initSatisfiesInvariantTest` | Initial state satisfies all invariants |
-| `producerWriteMaintainsBoundedCountTest` | INV-SEQ-01 after a write |
-| `consumerAdvanceMaintainsHappensBeforeTest` | INV-ORD-03 after an advance |
-| `fillToCapacityTest` | Fill ring to max |
-| `cacheRefreshScenarioTest` | Stale cache recovery |
-| `allocatorCapacityAtInitTest` | INV-MEM-04: buffer_capacity == CAPACITY at init |
-| `allocatorCapacityStableAcrossOpsTest` | INV-MEM-04: capacity stable across ops |
-| `alignmentAtInitTest` | INV-ALLOC-01: alignment flag set |
-| `zeroOverheadAtInitTest` | INV-ALLOC-02: ZST flag set |
-| `producerWriteInitializesSlotTest` | INV-INIT-01: write marks slot initialized |
-| `consumerAdvanceUninitializesSlotTest` | INV-INIT-01: consume marks slot uninitialized |
-| `initializedRangeWrapAroundTest` | INV-INIT-01: modular arithmetic after wrap |
-| `emptyRingNoInitializedSlotsTest` | INV-INIT-01: empty ring has empty set |
-| `allocatorInvariantsThroughCycleTest` | All invariants at every step of a cycle |
-| `numaPlacementAtInitTest` | INV-NUMA-01: placement flag set |
-| `numaFallbackAtInitTest` | INV-NUMA-02: fallback flag set |
-| `numaPolicyAtInitTest` | INV-NUMA-03: determinism flag set |
-| `numaInvariantsStableAcrossOpsTest` | NUMA invariants stable across ops |
+| `initSatisfiesInvariantTest` | Initial state satisfies `safetyInvariant` |
+| `sendTest` | Reserve, write and commit three items |
+| `commitPublishesWrittenOnlyTest` | A commit publishes only what was written |
+| `reserveStopsAtBufferEndTest` | A reservation stops at the end of the buffer |
+| `partialReservationTest` | Stale `cached_head`: a full reservation fails, a partial one takes what is free |
+| `cachedTailTrailsHeadTest` | After a direct consume, `cached_tail < hd`; `recv` reloads `tail` |
+| `readByCachedTailTest` | `recv` reads only up to the cached tail |
+| `recvStopsAtBufferEndTest` | `recv` stops at the end of the buffer, then continues from slot 0 |
+| `closeLetsOutstandingCommitTest` | A closed ring refuses reservations; one made before still commits |
+| `initializedRangeWrapAroundTest` | INV-INIT-01 after the buffer wraps |
 
 Run with:
 ```bash

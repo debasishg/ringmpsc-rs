@@ -6,9 +6,13 @@
 //! `quint-connect` runs `quint run --mbt` on `RingSPSC.qnt`, and this driver
 //! executes each step and compares its state with the spec's.
 //!
-//! One check goes beyond the production driver: on `consumerAdvance` the
-//! value popped must be the next one pushed, so FIFO is checked on values,
-//! not only on counts.
+//! The verified ring has no `close`, no partial reservation, and no slice,
+//! so its windows don't stop at the end of the buffer. So this driver
+//! checks what it does implement: a reserve grants the model's length (or
+//! nothing when the model's does), writes fit the reservation, a commit
+//! publishes what was written, and every consumed item is the next one
+//! pushed (FIFO on values, popped one at a time). The production driver
+//! checks the exact windows, partial reservations and `close`.
 //!
 //! Needs the Quint CLI (>= 0.31) on `PATH`:
 //!
@@ -51,33 +55,27 @@ struct RingSPSCState {
     tail: i64,
     cached_head: i64,
     cached_tail: i64,
+    reserved: i64,
+    written: i64,
     items_produced: i64,
-    buffer_capacity: i64,
     initialized: BTreeSet<i64>,
-    buffer_aligned: bool,
-    allocator_zst: bool,
-    numa_placement_valid: bool,
-    numa_fallback_safe: bool,
-    numa_policy_deterministic: bool,
+    closed: bool,
+    close_bound: i64,
 }
 
 impl State<VerifiedDriver> for RingSPSCState {
     fn from_driver(d: &VerifiedDriver) -> quint_connect::Result<Self> {
         Ok(RingSPSCState {
-            head: d.consumed as i64,
-            tail: d.produced as i64,
+            head: d.head as i64,
+            tail: d.tail as i64,
             cached_head: d.cached_head as i64,
             cached_tail: d.cached_tail as i64,
-            items_produced: d.produced as i64,
-            buffer_capacity: CAPACITY as i64,
+            reserved: d.reserved as i64,
+            written: d.written as i64,
+            items_produced: d.items_produced as i64,
             initialized: d.initialized.iter().map(|&i| i as i64).collect(),
-            // Allocator and NUMA flags are modeled as constants in the spec;
-            // the verified ring has no allocator or NUMA layer.
-            buffer_aligned: true,
-            allocator_zst: true,
-            numa_placement_valid: true,
-            numa_fallback_safe: true,
-            numa_policy_deterministic: true,
+            closed: d.closed,
+            close_bound: d.close_bound as i64,
         })
     }
 }
@@ -87,11 +85,16 @@ impl State<VerifiedDriver> for RingSPSCState {
 struct VerifiedDriver {
     producer: Producer<u64>,
     consumer: Consumer<u64>,
-    produced: u64,
-    consumed: u64,
+    head: u64,
+    tail: u64,
     cached_head: u64,
     cached_tail: u64,
+    reserved: u64,
+    written: u64,
+    items_produced: u64,
     initialized: BTreeSet<u64>,
+    closed: bool,
+    close_bound: u64,
 }
 
 impl Default for VerifiedDriver {
@@ -100,12 +103,73 @@ impl Default for VerifiedDriver {
         Self {
             producer,
             consumer,
-            produced: 0,
-            consumed: 0,
+            head: 0,
+            tail: 0,
             cached_head: 0,
             cached_tail: 0,
+            reserved: 0,
+            written: 0,
+            items_produced: 0,
             initialized: BTreeSet::new(),
+            closed: false,
+            close_bound: 0,
         }
+    }
+}
+
+fn min(a: u64, b: u64) -> u64 {
+    a.min(b)
+}
+
+/// `write_window`'s length, as in the model: stops at the buffer's end.
+fn write_window_len(t: u64, n: u64) -> u64 {
+    min(n, CAPACITY - t % CAPACITY)
+}
+
+/// `read_window`'s length, as in the model: none when `t <= h`.
+fn read_window_len(h: u64, t: u64) -> u64 {
+    if t <= h {
+        0
+    } else {
+        min(t - h, CAPACITY - h % CAPACITY)
+    }
+}
+
+impl VerifiedDriver {
+    /// The model's `reserveOutcome`: the new `cached_head` and the length.
+    fn reserve_outcome(&self, n: u64, partial: bool) -> (u64, u64) {
+        let want = min(n, CAPACITY);
+        if CAPACITY - (self.tail - self.cached_head) >= want {
+            return (self.cached_head, write_window_len(self.tail, want));
+        }
+        let space = CAPACITY - (self.tail - self.head);
+        let take = if space >= want {
+            want
+        } else if partial && space > 0 {
+            space
+        } else {
+            0
+        };
+        (self.head, if take > 0 { write_window_len(self.tail, take) } else { 0 })
+    }
+
+    /// Pops `k` items, checking each is the next one pushed.
+    fn pop(&mut self, k: u64) {
+        for _ in 0..k {
+            assert_eq!(
+                self.consumer.pop(),
+                Some(self.head),
+                "verified pop returned the wrong item"
+            );
+            self.initialized.remove(&(self.head % CAPACITY));
+            self.head += 1;
+        }
+    }
+
+    fn close(&mut self) {
+        // The verified ring has no close; only the model's state changes.
+        self.closed = true;
+        self.close_bound = self.tail + self.reserved;
     }
 }
 
@@ -117,40 +181,52 @@ impl Driver for VerifiedDriver {
             init => {
                 *self = Self::default();
             },
-            producerReserveFast => {
-                // Guard-only in the spec: nothing to execute.
-            },
-            producerRefreshCache => {
-                self.cached_head = self.consumed;
+            producerReserve(n: i64, partial: bool) => {
+                if !self.closed {
+                    let (n, want) = (n as u64, min(n as u64, CAPACITY));
+                    let (cached_head, len) = self.reserve_outcome(n, partial);
+                    // The verified reserve is all or nothing, with no
+                    // buffer-end cut: it must grant the model's window, or
+                    // refuse what the model refuses.
+                    let ask = if len > 0 { len } else if partial { 1 } else { want };
+                    assert_eq!(
+                        self.producer.reserve(ask as usize) as u64,
+                        len,
+                        "verified reserve({ask}) disagrees with the spec"
+                    );
+                    self.cached_head = cached_head;
+                    self.reserved = len;
+                }
             },
             producerWrite => {
-                // The spec's guard (tail - cached_head < CAPACITY) means the
-                // real ring has room, so a verified push must succeed.
-                let slot = self.produced % CAPACITY;
-                assert!(
-                    self.producer.push(self.produced).is_ok(),
-                    "verified push refused, but the spec says there is room"
-                );
-                self.initialized.insert(slot);
-                self.produced += 1;
+                let seq = self.tail + self.written;
+                self.producer.write_next(seq);
+                self.initialized.insert(seq % CAPACITY);
+                self.written += 1;
+                self.items_produced += 1;
             },
-            consumerReadFast => {
-                // Guard-only in the spec: nothing to execute.
-            },
-            consumerRefreshCache => {
-                self.cached_tail = self.produced;
-            },
-            consumerAdvance => {
-                // The spec's guard (head < tail) means an item is published.
-                // It must be the next one pushed: FIFO on values.
-                let slot = self.consumed % CAPACITY;
+            producerCommit => {
                 assert_eq!(
-                    self.consumer.pop(),
-                    Some(self.consumed),
-                    "verified pop returned the wrong item"
+                    self.producer.commit() as u64,
+                    self.written,
+                    "verified commit publishes what was written"
                 );
-                self.initialized.remove(&slot);
-                self.consumed += 1;
+                self.tail += self.written;
+                self.reserved = 0;
+                self.written = 0;
+            },
+            close => self.close(),
+            closeLate => self.close(),
+            consumerRecv(k: i64) => {
+                if self.cached_tail <= self.head {
+                    self.cached_tail = self.tail;
+                }
+                let n = min(k as u64, read_window_len(self.head, self.cached_tail));
+                self.pop(n);
+            },
+            consumerDrain(max: i64) => {
+                let k = min(self.tail - self.head, max as u64);
+                self.pop(k);
             },
         })
     }
@@ -177,12 +253,25 @@ fn simulation() {
 }
 
 /// The production driver's fixed seeds, so both rings see the same traces.
-#[quint_run(spec = "../../crates/ringmpsc/tla/RingSPSC.qnt", main = "RingSPSC", seed = "1729", max_samples = 20)]
+#[quint_run(
+    spec = "../../crates/ringmpsc/tla/RingSPSC.qnt",
+    main = "RingSPSC",
+    step = "stepLateClose",
+    seed = "1729",
+    max_samples = 20,
+    max_steps = 40
+)]
 fn simulation_deep() -> impl Driver {
     VerifiedDriver::default()
 }
 
-#[quint_run(spec = "../../crates/ringmpsc/tla/RingSPSC.qnt", main = "RingSPSC", seed = "314159")]
+#[quint_run(
+    spec = "../../crates/ringmpsc/tla/RingSPSC.qnt",
+    main = "RingSPSC",
+    step = "stepLateClose",
+    seed = "314159",
+    max_steps = 40
+)]
 fn simulation_seed_variation() -> impl Driver {
     VerifiedDriver::default()
 }
