@@ -1,7 +1,8 @@
 //! Loom-based concurrency tests for ringmpsc-rs.
 //!
-//! Run with: `cargo test --features loom --test loom_tests --release`
-//! (add `stack-ring` for the `StackChannel` test).
+//! Run with:
+//! `cargo test -p ringmpsc-rs --features loom,stack-ring --test loom_tests --release`
+//! (`stack-ring` adds the `StackChannel` tests).
 //!
 //! Loom explores the thread interleavings of each test to find concurrency
 //! bugs that only show up under particular schedules.

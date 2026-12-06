@@ -109,7 +109,9 @@ for m in "${mutations[@]}"; do
         echo "caught  $what ($test): $why"
     else
         echo "ERROR   $what: $test neither passed nor caught it:"
-        grep -m3 -E "panicked|error|Model exceeded" <<<"$out" | sed 's/^/        /'
+        # No matching line (a renamed test runs nothing) must not stop the
+        # script under `set -e` before the remaining mutations run.
+        grep -m3 -E "panicked|error|Model exceeded|0 passed" <<<"$out" | sed 's/^/        /' || true
         failed=1
     fi
 done

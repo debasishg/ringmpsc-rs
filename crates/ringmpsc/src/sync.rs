@@ -4,7 +4,7 @@
 //!
 //! With the feature on, every ring in the build uses loom's types, and loom
 //! types may only be used inside `loom::model`. So build with `loom` only to
-//! run the loom tests (`--features loom --test loom_tests`).
+//! run the loom tests (`--features loom,stack-ring --test loom_tests`).
 //!
 //! Without the feature, everything here is std's type or a zero-cost wrapper
 //! over it, and [`SlotTracker`] is a zero-sized no-op.
