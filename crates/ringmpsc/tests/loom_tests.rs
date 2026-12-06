@@ -548,3 +548,41 @@ fn loom_wake_flag_no_lost_wakeup_after_clear() {
         assert!(first || second || woke, "lost wake-up after the consumer cleared the flag");
     });
 }
+
+/// The metrics counters' load+store add (#60), on the real `CounterImpl`:
+/// with one writer and a concurrent reader, no count is lost, and the reader
+/// only ever sees a value the writer stored.
+#[test]
+fn loom_single_writer_counter() {
+    loom::model(|| {
+        let counter = Arc::new(ringmpsc_rs::CounterImpl::<AtomicU64>::new());
+        let writer = {
+            let counter = Arc::clone(&counter);
+            thread::spawn(move || {
+                counter.add(1);
+                counter.add(2);
+            })
+        };
+        let seen = counter.get();
+        assert!(matches!(seen, 0 | 1 | 3), "reader saw {seen}, which the writer never stored");
+        writer.join().expect("writer thread");
+        assert_eq!(counter.get(), 3, "a count was lost");
+    });
+}
+
+/// Why the counters need a single writer: with two, loom finds the
+/// interleaving where both read 0 and one add is lost.
+#[test]
+#[should_panic(expected = "a count was lost")]
+fn loom_counter_two_writers_lose_a_count() {
+    loom::model(|| {
+        let counter = Arc::new(ringmpsc_rs::CounterImpl::<AtomicU64>::new());
+        let other = {
+            let counter = Arc::clone(&counter);
+            thread::spawn(move || counter.add(1))
+        };
+        counter.add(1);
+        other.join().expect("writer thread");
+        assert_eq!(counter.get(), 2, "a count was lost");
+    });
+}
