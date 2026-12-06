@@ -33,7 +33,7 @@ cargo test -p ringwal --release
 
 # Concurrency verification — mandatory before merge when touching atomics/ordering/unsafe
 cargo test -p ringmpsc-rs --features loom,stack-ring --test loom_tests --release
-crates/ringmpsc/scripts/loom-mutation-check.sh   # each tail/head Release/Acquire is caught by a loom test
+crates/ringmpsc/scripts/loom-mutation-check.sh   # each tail/head Release/Acquire (19) is caught by a loom test
 cargo +nightly miri test -p ringmpsc-rs --features stack-ring --test miri_tests
 cargo +nightly miri test -p ringmpsc-rs --features stack-ring --test consume_panic_tests
 MIRIFLAGS="-Zmiri-preemption-rate=0.1" cargo +nightly miri test -p ringmpsc-rs --features stack-ring --test miri_stack_overlap_test

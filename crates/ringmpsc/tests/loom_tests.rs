@@ -74,6 +74,66 @@ fn loom_spsc_box_across_the_wrap() {
     });
 }
 
+/// The producer side of the wrap tests below: `ITEMS` `u64`s, one push at a
+/// time, into a ring of 2 slots, so the third reuses slot 0.
+const WRAP_ITEMS: u64 = 3;
+
+/// One producer pushes `WRAP_ITEMS` items into a 2-slot ring while the
+/// consumer drains with `consume`, which returns how many items it took.
+/// Every item arrives once, in order. One test per consume path, so the
+/// mutation check can tell which path's `tail` Acquire or `head` Release a
+/// test covers.
+fn channel_wrap(consume: fn(&mut ringmpsc_rs::Consumer<u64>, &mut Vec<u64>) -> usize) {
+    model_bounded(2, move || {
+        let channel = Channel::<u64>::new(one_producer(1));
+        let producer = channel.register().expect("one producer");
+
+        let sender = thread::spawn(move || {
+            for i in 0..WRAP_ITEMS {
+                while !producer.push(i) {
+                    thread::yield_now();
+                }
+            }
+        });
+
+        let mut consumer = channel.consumer().expect("one consumer");
+        let mut received = Vec::new();
+        while (received.len() as u64) < WRAP_ITEMS {
+            if consume(&mut consumer, &mut received) == 0 {
+                thread::yield_now();
+            }
+        }
+        sender.join().expect("producer thread");
+        assert_eq!(received, (0..WRAP_ITEMS).collect::<Vec<_>>());
+    });
+}
+
+/// `recv`: `readable`'s Acquire refresh of `cached_tail`, then `advance`'s
+/// Release store of `head`.
+#[test]
+fn loom_recv_across_the_wrap() {
+    channel_wrap(|consumer, received| {
+        let mut out = [0u64; 2];
+        let n = consumer.recv(&mut out);
+        received.extend_from_slice(&out[..n]);
+        n
+    });
+}
+
+/// `consume_all_up_to`: `consume_up_to_shared`.
+#[test]
+fn loom_consume_all_up_to_across_the_wrap() {
+    channel_wrap(|consumer, received| consumer.consume_all_up_to(2, |&item| received.push(item)));
+}
+
+/// `consume_all_up_to_owned`: `consume_up_to_owned_shared`.
+#[test]
+fn loom_consume_all_up_to_owned_across_the_wrap() {
+    channel_wrap(|consumer, received| {
+        consumer.consume_all_up_to_owned(2, |item| received.push(item))
+    });
+}
+
 /// Partial reservations (INV-RES-01): capacity 4, and the producer writes 5
 /// items with `reserve(3)`, looping as `CLAUDE.md` says to, while the
 /// consumer drains. A reservation can end at the end of the buffer and
@@ -315,6 +375,82 @@ fn loom_stack_spsc_box_across_the_wrap() {
         drop(consumer);
         sender.join().expect("producer thread");
         assert_eq!(received, (0..ITEMS).collect::<Vec<_>>());
+    });
+}
+
+#[cfg(feature = "stack-ring")]
+type StackChannel2 = ringmpsc_rs::StackChannel<u64, 2, 1>;
+
+/// As `channel_wrap`, on the stack ring. `consume` gets the channel too, for
+/// the `peek`/`advance` test.
+#[cfg(feature = "stack-ring")]
+fn stack_wrap(
+    consume: for<'a> fn(&'a StackChannel2, &mut ringmpsc_rs::StackConsumer<'a, u64, 2, 1>, &mut Vec<u64>) -> usize,
+) {
+    model_bounded(2, move || {
+        let channel = Arc::new(StackChannel2::new());
+
+        let sender = {
+            let channel = Arc::clone(&channel);
+            thread::spawn(move || {
+                let producer = channel.register().expect("one producer");
+                for i in 0..WRAP_ITEMS {
+                    while !producer.push(i) {
+                        thread::yield_now();
+                    }
+                }
+            })
+        };
+
+        let mut consumer = channel.consumer().expect("one consumer");
+        let mut received = Vec::new();
+        while (received.len() as u64) < WRAP_ITEMS {
+            if consume(&channel, &mut consumer, &mut received) == 0 {
+                thread::yield_now();
+            }
+        }
+        drop(consumer);
+        sender.join().expect("producer thread");
+        assert_eq!(received, (0..WRAP_ITEMS).collect::<Vec<_>>());
+    });
+}
+
+/// `StackChannel::consume_all`: `StackRing::consume_batch`.
+#[cfg(feature = "stack-ring")]
+#[test]
+fn loom_stack_consume_all_across_the_wrap() {
+    stack_wrap(|_, consumer, received| consumer.consume_all(|&item| received.push(item)));
+}
+
+/// `StackChannel::consume_all_up_to`: `StackRing::consume_up_to`.
+#[cfg(feature = "stack-ring")]
+#[test]
+fn loom_stack_consume_all_up_to_across_the_wrap() {
+    stack_wrap(|_, consumer, received| consumer.consume_all_up_to(2, |&item| received.push(item)));
+}
+
+/// `StackRing::peek` (Acquire refresh of `cached_tail`) and `advance`
+/// (Release store of `head`), called directly while the test holds the
+/// channel's one consumer handle.
+#[cfg(feature = "stack-ring")]
+#[test]
+fn loom_stack_peek_advance_across_the_wrap() {
+    stack_wrap(|channel, _consumer, received| {
+        let ring = channel.get_ring(0).expect("ring 0");
+        // Safety: (INV-SW-02) this thread holds the channel's only consumer
+        // handle, so it is the ring's one consumer; it reads only the `len`
+        // published slots `peek` returned (INV-INIT-01), and none after
+        // `advance` hands them back.
+        unsafe {
+            let Some((ptr, len)) = ring.peek() else {
+                return 0;
+            };
+            for k in 0..len {
+                received.push(*ptr.add(k));
+            }
+            ring.advance(len);
+            len
+        }
     });
 }
 

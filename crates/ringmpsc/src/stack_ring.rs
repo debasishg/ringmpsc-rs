@@ -263,8 +263,9 @@ impl<T, const N: usize> StackRing<T, N> {
             closed: AtomicBool::new(false),
             head: CacheAligned::new(AtomicU64::new(0)),
             cached_tail: crate::sync::UnsafeCell::new(0),
-            // SAFETY: MaybeUninit<T> does not require initialization
-            // This is the standard pattern for const-initializing arrays of MaybeUninit
+            // SAFETY: an array of `MaybeUninit<T>` needs no initialization, and
+            // no slot is read before the producer writes and publishes it
+            // (INV-INIT-01). The standard way to const-initialize such an array.
             buffer: CacheAligned::new(unsafe { MaybeUninit::uninit().assume_init() }),
             slots: SlotTracker::new(N),
         }
@@ -283,8 +284,9 @@ impl<T, const N: usize> StackRing<T, N> {
             closed: AtomicBool::new(false),
             head: CacheAligned::new(AtomicU64::new(0)),
             cached_tail: crate::sync::UnsafeCell::new(0),
-            // SAFETY: MaybeUninit<T> does not require initialization
-            // This is the standard pattern for const-initializing arrays of MaybeUninit
+            // SAFETY: an array of `MaybeUninit<T>` needs no initialization, and
+            // no slot is read before the producer writes and publishes it
+            // (INV-INIT-01). The standard way to const-initialize such an array.
             buffer: CacheAligned::new(unsafe { MaybeUninit::uninit().assume_init() }),
             slots: SlotTracker::new(N),
         }
@@ -772,10 +774,10 @@ impl<T, const N: usize> StackRing<T, N> {
         // `consumed.pos()` to `end` or to the end of the buffer, whichever
         // comes first, and `None` once `consumed.pos() == end`.
         while let Some((idx, len)) = crate::window::read_window(consumed.pos(), end, N) {
+            self.slots.touch(idx, len);
             // Safety: `idx + len <= N` [lean: read_window_spec], so `idx < N`
             // (INV-MEM-02); this thread is the consumer and `[head, end)` is
             // published, per the caller (INV-INIT-01).
-            self.slots.touch(idx, len);
             let run = unsafe { self.slot_ptr(idx) };
             for k in 0..len {
                 // INV-INIT-01: Verify we're reading from initialized range

@@ -14,7 +14,11 @@ categories = ["concurrency", "data-structures"]
 workspace = true
 
 [features]
-# Enable loom for concurrency testing (cargo test --features loom)
+# Loom's atomics and cells in Ring, StackRing and Channel (src/sync.rs), for
+# the loom tests only:
+#   cargo test -p ringmpsc-rs --features loom,stack-ring --test loom_tests --release
+# Loom's types panic outside `loom::model`, so every other test fails with
+# this feature on. It also makes StackRing::new and StackChannel::new non-const.
 loom = ["dep:loom"]
 # Enable stack-allocated ring buffer variants (StackRing, StackChannel)
 stack-ring = []

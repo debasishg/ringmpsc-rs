@@ -2,15 +2,15 @@ Run concurrency verification for the `ringmpsc-rs` crate. This covers two comple
 
 **Step 1 — Loom (exhaustive state-space exploration)**
 ```
-cargo test -p ringmpsc-rs --features loom --test loom_tests --release
+cargo test -p ringmpsc-rs --features loom,stack-ring --test loom_tests --release
 ```
-Under the `loom` feature, `Ring`, `StackRing` and `Channel` run on loom's atomics (`src/sync.rs`), and loom explores their thread interleavings up to the tests' preemption bound. It takes about half a minute; do not interrupt it. If it finds a violation it prints the failing schedule. Add `stack-ring` to the features to include the `StackChannel` test.
+Under the `loom` feature, `Ring`, `StackRing` and `Channel` run on loom's atomics (`src/sync.rs`), and loom explores their thread interleavings up to the tests' preemption bound. It takes about half a minute; do not interrupt it. If it finds a violation it prints the failing schedule. `stack-ring` adds the `StackChannel` tests.
 
 **Step 1b — Loom mutation check**
 ```
 crates/ringmpsc/scripts/loom-mutation-check.sh
 ```
-Weakens each Release/Acquire on `tail` and `head` in `ring.rs` and `stack_ring.rs` to Relaxed, one at a time, and fails unless the loom test named for it fails. Restores the files on exit. About a minute.
+Weakens each Release/Acquire on `tail` and `head` in `ring.rs` and `stack_ring.rs` to Relaxed, one at a time (19 in all, each in a named function), on a temporary copy of the workspace. Fails unless the loom test named for each mutation fails with a causality violation or its own assertion. Not covered: `is_empty`'s Acquire and the `closed` flag. About a minute.
 
 **Step 2 — Miri (undefined behaviour detection)**
 ```

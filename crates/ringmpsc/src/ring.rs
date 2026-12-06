@@ -852,9 +852,9 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         // `consumed.pos()` to `end` or to the end of the buffer, whichever
         // comes first, and `None` once `consumed.pos() == end`.
         while let Some((idx, len)) = crate::window::read_window(consumed.pos(), end, cap) {
+            self.slots.touch(idx, len);
             // SAFETY: `idx + len <= cap` [lean: read_window_spec], so the run
             // `idx..idx + len` lies in the buffer (INV-MEM-02).
-            self.slots.touch(idx, len);
             let run = unsafe { self.slot(idx) };
             for k in 0..len {
                 // INV-INIT-01: Verify we're reading from initialized range
