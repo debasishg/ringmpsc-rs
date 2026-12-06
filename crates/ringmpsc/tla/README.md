@@ -10,6 +10,8 @@ This directory contains the [Quint](https://quint-lang.org/) specifications for 
 |------|-------------|
 | [RingSPSC.qnt](RingSPSC.qnt) | SPSC ring buffer spec: state, actions, safety invariants, embedded tests |
 | [RingSPSCLiveness.qnt](RingSPSCLiveness.qnt) | Temporal (liveness) properties; imports `RingSPSC` (requires Quint ≥ 0.32.0) |
+| [ChannelMPSC.qnt](ChannelMPSC.qnt) | The channel around the rings: registration, `close`, and the `WakeFlag` handshake with store buffers (INV-CH-01/04/06) |
+| [ChannelMPSCLiveness.qnt](ChannelMPSCLiveness.qnt) | Liveness of the channel: every committed item is consumed despite parking (`committedItemsConsumed`) |
 | [../tests/quint_mbt.rs](../tests/quint_mbt.rs) | Model-based test driver (ITF trace replay via `quint-connect`) |
 
 ## Design Decisions
@@ -101,6 +103,11 @@ quint verify RingSPSC.qnt --main=RingSPSC --invariant=safetyInvariant --backend=
 # Exhaustive liveness checking (requires Quint ≥ 0.32.0, JDK 21+)
 quint verify RingSPSCLiveness.qnt --main=RingSPSCLiveness --temporal=eventuallyConsumed --backend=tlc
 quint verify RingSPSCLiveness.qnt --main=RingSPSCLiveness --temporal=producerProgress --backend=tlc
+
+# The channel model (about 685,000 states)
+quint test ChannelMPSC.qnt --main=ChannelMPSC
+quint verify ChannelMPSC.qnt --main=ChannelMPSC --invariant=safetyInvariant --backend=tlc
+quint verify ChannelMPSCLiveness.qnt --main=ChannelMPSCLiveness --temporal=committedItemsConsumed --backend=tlc
 
 # Symbolic model checking via Apalache backend (requires JDK 21+)
 # Complementary to TLC — works well at larger parameter values.

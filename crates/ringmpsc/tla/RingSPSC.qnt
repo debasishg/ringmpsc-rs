@@ -36,7 +36,7 @@
 // Not modelled: u64 wrap. The model uses unbounded `int`; the code assumes
 // no sequence passes u64::MAX (INV-SEQ-03), and the index arithmetic is
 // proved in Lean (`window.rs`). Several producers, the registry and the
-// WakeFlag handshake are #63's second module.
+// WakeFlag handshake are in ChannelMPSC.qnt.
 //
 // Run with:
 //   quint test RingSPSC.qnt --main=RingSPSC
