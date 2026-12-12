@@ -588,10 +588,14 @@ impl<T, const N: usize> StackRing<T, N> {
         // tail (INV-SEQ-05).
         let tail = unsafe { self.producer_tail() };
         let new_tail = tail.wrapping_add(n as u64);
-        let head = self.head.load(Ordering::Relaxed);
 
-        // INV-SEQ-01: Bounded Count - items in ring never exceed capacity
-        debug_assert_bounded_count!(new_tail.wrapping_sub(head) as usize, N);
+        // INV-SEQ-01: Bounded Count - items in ring never exceed capacity.
+        // The macro evaluates the `head` load only in debug builds: in
+        // release it would touch the consumer's line on every commit (#60).
+        debug_assert_bounded_count!(
+            new_tail.wrapping_sub(self.head.load(Ordering::Relaxed)) as usize,
+            N
+        );
 
         // INV-SEQ-02: Monotonic Progress - tail only increases
         debug_assert_monotonic!("tail", tail, new_tail);

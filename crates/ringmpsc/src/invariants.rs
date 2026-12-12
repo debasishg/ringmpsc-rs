@@ -19,12 +19,16 @@
 /// Used in: `commit_internal()` after computing `new_tail`
 macro_rules! debug_assert_bounded_count {
     ($count:expr, $capacity:expr) => {
-        debug_assert!(
-            $count <= $capacity,
-            "INV-SEQ-01 violated: count {} exceeds capacity {}",
-            $count,
-            $capacity
-        )
+        if cfg!(debug_assertions) {
+            let count = $count;
+            let capacity = $capacity;
+            assert!(
+                count <= capacity,
+                "INV-SEQ-01 violated: count {} exceeds capacity {}",
+                count,
+                capacity
+            );
+        }
     };
 }
 
