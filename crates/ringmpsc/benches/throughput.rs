@@ -3,7 +3,7 @@
 //! ring, plus a paced consumer (`DrainPacer`) against one that only backs off,
 //! and its latency when idle.
 //!
-//! Every consumer adds its items into a checksum that is checked against
+//! Throughput consumers add their items into a checksum that is checked against
 //! what the producers sent, and only the transfer is timed, not spawning or
 //! joining threads (see `common/mod.rs`, #60). Waiting threads back off
 //! (spin, then yield) instead of spinning. Figures recorded before those
@@ -310,80 +310,148 @@ fn bench_polling(c: &mut Criterion) {
         }
     }
 
+    let count = 2_000_000;
+    group.throughput(Throughput::Elements(count));
+    for paced in [false, true] {
+        let policy = if paced { "paced" } else { "backoff" };
+        group.bench_function(BenchmarkId::new("1P_drain_limit_32", policy), |b| {
+            b.iter_custom(|iters| {
+                time_u32_rounds_with(
+                    iters,
+                    Config::new(16, 1, false),
+                    1,
+                    count,
+                    4096,
+                    Some(32),
+                    paced,
+                )
+            });
+        });
+    }
     group.finish();
 }
 
-/// What the pacer costs an idle consumer (#60): the time from a `push` until
-/// the producer sees the consumer's acknowledgement, with 2–10 µs between
-/// pushes so the consumer is waiting when each one arrives. The gaps vary so
-/// that pushes don't fall into step with the consumer's polls.
+/// Signal shutdown even if the producer panics inside Criterion.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+const ACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn wait_for_ack(acked: &AtomicU64, sent: u64, start: Instant, handle: &thread::JoinHandle<()>) {
+    let mut spins = 0u32;
+    while acked.load(Ordering::Acquire) < sent {
+        std::hint::spin_loop();
+        spins = spins.wrapping_add(1);
+        // Keep clock and thread checks off the usual acknowledgement path.
+        if spins.is_multiple_of(4096) {
+            assert!(
+                !handle.is_finished(),
+                "consumer exited before acknowledging item {sent}"
+            );
+            assert!(
+                start.elapsed() < ACK_TIMEOUT,
+                "timed out waiting for item {sent}"
+            );
+        }
+    }
+}
+
+/// Time from the first push through acknowledgement of the entire burst.
+/// Random gaps keep pushes from falling into step with the consumer's polls.
 fn bench_idle_latency(c: &mut Criterion) {
     let mut group = c.benchmark_group("idle_latency");
-
-    for paced in [false, true] {
-        group.bench_function(if paced { "paced" } else { "backoff" }, |b| {
-            let config = Config::new(12, 1, false);
-            let channel = Channel::<u32>::new(config);
-            let producer = channel.register().expect("register producer");
-            let mut consumer = channel.consumer().expect("no other consumer exists");
-            let acked = Arc::new(AtomicU64::new(0));
-            let stop = Arc::new(AtomicBool::new(false));
-
-            let handle = {
-                let (acked, stop) = (Arc::clone(&acked), Arc::clone(&stop));
-                thread::spawn(move || {
-                    let mut received = 0u64;
-                    let mut backoff = Backoff::new();
-                    let mut pacer = DrainPacer::new(config.capacity());
-                    while !stop.load(Ordering::Relaxed) {
-                        let n = consumer.consume_all(|v| {
-                            std::hint::black_box(*v);
-                        });
-                        if n > 0 {
-                            received += n as u64;
-                            acked.store(received, Ordering::Release);
+    // (case, minimum gap in ns, gap range in ns, pushes per exchange)
+    for (case, min_gap, spread, burst) in [
+        ("short", 2_000, 8_000u32, 1),
+        ("sustained", 50_000, 50_000, 1),
+        ("sparse", 500_000, 1_500_000, 1),
+        ("burst_32", 50_000, 50_000, 32),
+    ] {
+        for paced in [false, true] {
+            let policy = if paced { "paced" } else { "backoff" };
+            let mut samples = Vec::new();
+            group.bench_function(BenchmarkId::new(case, policy), |b| {
+                let config = Config::new(12, 1, false);
+                let channel = Channel::<u32>::new(config);
+                let producer = channel.register().expect("register producer");
+                let mut consumer = channel.consumer().expect("no other consumer exists");
+                let acked = Arc::new(AtomicU64::new(0));
+                let stop = StopOnDrop(Arc::new(AtomicBool::new(false)));
+                let (ready, started) = std::sync::mpsc::sync_channel(1);
+                let handle = {
+                    let (acked, stop) = (Arc::clone(&acked), Arc::clone(&stop.0));
+                    thread::spawn(move || {
+                        let mut received = 0u64;
+                        let mut backoff = Backoff::new();
+                        let mut pacer = DrainPacer::new(config.capacity());
+                        ready.send(()).expect("producer still waiting");
+                        while !stop.load(Ordering::Relaxed) {
+                            let n = consumer.consume_all(|v| {
+                                std::hint::black_box(*v);
+                            });
+                            if n > 0 {
+                                received += n as u64;
+                                acked.store(received, Ordering::Release);
+                            }
+                            if paced {
+                                pacer.pace(n);
+                            } else if n > 0 {
+                                backoff.reset();
+                            } else {
+                                backoff.snooze();
+                            }
                         }
-                        if paced {
-                            pacer.pace(n);
-                        } else if n > 0 {
-                            backoff.reset();
-                        } else {
-                            backoff.snooze();
+                    })
+                };
+                started
+                    .recv_timeout(ACK_TIMEOUT)
+                    .expect("consumer failed to start");
+                let mut sent = 0u64;
+                let mut seed = 1u32;
+                b.iter_custom(|iters| {
+                    let mut elapsed = Duration::ZERO;
+                    for _ in 0..iters {
+                        // xorshift32
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        let gap = Duration::from_nanos(min_gap + u64::from(seed % spread));
+                        let idle = Instant::now();
+                        while idle.elapsed() < gap {
+                            std::hint::spin_loop();
                         }
+                        let start = Instant::now();
+                        for _ in 0..burst {
+                            assert!(producer.push(1), "ring full or closed");
+                        }
+                        sent += burst;
+                        wait_for_ack(&acked, sent, start, &handle);
+                        let latency = start.elapsed();
+                        elapsed += latency;
+                        samples.push(latency);
                     }
-                })
-            };
-
-            let mut sent = 0u64;
-            let mut seed = 1u32;
-            b.iter_custom(|iters| {
-                let mut elapsed = Duration::ZERO;
-                for _ in 0..iters {
-                    // xorshift32
-                    seed ^= seed << 13;
-                    seed ^= seed >> 17;
-                    seed ^= seed << 5;
-                    let gap = Duration::from_nanos(2_000 + u64::from(seed % 8_000));
-                    let idle = Instant::now();
-                    while idle.elapsed() < gap {
-                        std::hint::spin_loop();
-                    }
-
-                    let start = Instant::now();
-                    assert!(producer.push(1), "ring full or closed");
-                    sent += 1;
-                    while acked.load(Ordering::Acquire) < sent {
-                        std::hint::spin_loop();
-                    }
-                    elapsed += start.elapsed();
-                }
-                elapsed
+                    elapsed
+                });
+                drop(stop);
+                handle.join().expect("consumer thread");
             });
-            stop.store(true, Ordering::Relaxed);
-            handle.join().expect("consumer thread");
-        });
+            // Criterion also calls the routine during warm-up. Skip filtered
+            // cases and single-exchange smoke tests.
+            if samples.len() >= 100 {
+                samples.sort_unstable();
+                let percentile = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1];
+                println!(
+                    "idle_latency/{case}/{policy} ({} exchanges including warm-up): p50 {:?}, p95 {:?}, p99 {:?}",
+                    samples.len(), percentile(50), percentile(95), percentile(99)
+                );
+            }
+        }
     }
-
     group.finish();
 }
 

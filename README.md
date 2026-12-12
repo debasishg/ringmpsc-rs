@@ -117,7 +117,7 @@ Ranges: `main` SPSC (`throughput`) 7.28–8.89, heap ring 6.36–7.29, MPSC heap
 
 #### Consumer pacing (#60)
 
-`DrainPacer` is opt-in: called after each drain, it waits (at most 500 ns) while drains come back small and stops waiting while they come back full. "Backoff" is the same consumer waiting only after empty drains, as in the other benchmarks. Medians of three rounds of `--bench throughput -- '^(polling|idle_latency)/'`.
+`DrainPacer` is opt-in: called after each drain, it increases the spin target for small drains and reduces it for full drains. The default 500 ns cap applies to the target. Actual delays can be longer due to spin overshoot or scheduling. After 64 consecutive empty drains it yields on each further empty drain, with no time bound. "Backoff" is the same consumer waiting only after empty drains, as in the other benchmarks. Medians of three rounds of `--bench throughput -- '^(polling|idle_latency)/'`.
 
 | Benchmark | Backoff | Paced | Change |
 |-----------|---------|-------|--------|
@@ -128,9 +128,11 @@ Ranges: `main` SPSC (`throughput`) 7.28–8.89, heap ring 6.36–7.29, MPSC heap
 | 1P, 4096-slot reservations | 8.04 Gelem/s | **10.08 Gelem/s** | 1.25× |
 | 2P / 4P / 8P, 4096-slot | 18.30 / 15.09 / 10.81 Gelem/s | 18.30 / 15.19 / 10.84 Gelem/s | 1.00 / 1.01 / 1.00× |
 | 1P, 1-slot, 16-slot ring | **118 Melem/s** | 99 Melem/s | 0.84× |
-| Idle latency (push until acknowledged) | **235 ns** | 424 ns | +189 ns |
+| Short idle latency (2–10 µs gaps, push until acknowledged) | **235 ns** | 424 ns | +189 ns |
 
 Every run agreed with its median to within 8%, and the 1-slot and 32-slot rows, apart from the 16-slot ring, to within 2%. Two rows get worse: a 16-slot ring, which its producer fills during a wait, and the time to notice an item that arrives while the consumer is idle. The tables above predate #77, so their one-item rows are lower than the "Backoff" column here.
+
+The table records the original short-idle benchmark. The expanded `idle_latency` group also measures sustained idle (50–100 µs gaps), sparse traffic (0.5–2 ms), and a 32-push burst after 50–100 µs. Each exchange times the first push through acknowledgement of the final item. Alongside Criterion’s aggregate, the benchmark prints p50, p95 and p99 across individual exchanges including warm-up. The `polling/1P_drain_limit_32` case uses 4096-slot reservations and caps each drain at 32 items.
 
 #### Stack vs Heap (`--features stack-ring --bench stack_vs_heap`)
 

@@ -1,5 +1,12 @@
 use std::time::{Duration, Instant};
 
+#[derive(Debug, PartialEq, Eq)]
+enum PaceAction {
+    Continue,
+    Spin(Duration),
+    Yield,
+}
+
 /// Paces a consumer's polling: waits between drains that come back small,
 /// and stops waiting while they come back full.
 ///
@@ -16,10 +23,10 @@ use std::time::{Duration, Instant};
 ///
 /// # The trade
 ///
-/// An item that arrives during a wait is seen only when the wait ends: up to
-/// the maximum wait later, 500 ns by default. (The thread may also be
-/// descheduled, as with any spin loop.) Use a plain [`Backoff`] where that
-/// matters more than throughput.
+/// The default spin target is capped at 500 ns. Clock resolution, spin
+/// hints and preemption can make the actual delay longer. After sustained
+/// inactivity the consumer yields to the scheduler, with no time bound.
+/// Use a plain [`Backoff`] to avoid pacing nonempty drains.
 ///
 /// Very small rings can lose throughput too: a 16-slot ring ran 16% slower
 /// paced on an M1, because its producer fills it during a wait.
@@ -67,7 +74,7 @@ impl DrainPacer {
     /// Default cap on the full batch. On an M1, 1024 beat 64 and 256 with
     /// 1-slot and 32-slot reservations (#60).
     const MAX_FULL_BATCH: usize = 1024;
-    /// Default longest wait. On an M1, 1 and 2 µs gained nothing over it.
+    /// Default maximum spin target. On an M1, 1 and 2 µs gained nothing over it.
     const DEFAULT_MAX_WAIT: Duration = Duration::from_nanos(500);
     /// The first wait after running without one; shorter waits become none.
     const MIN_WAIT: Duration = Duration::from_nanos(64);
@@ -78,7 +85,7 @@ impl DrainPacer {
     /// A pacer for rings of `ring_capacity` slots.
     ///
     /// A drain counts as full at half of `ring_capacity`, but at most at 1024
-    /// items, and no wait is longer than 500 ns. Passing a capacity larger
+    /// items. The maximum spin target is 500 ns. Passing a capacity larger
     /// than the real one makes the consumer wait while producers sit blocked
     /// on full rings.
     ///
@@ -100,11 +107,12 @@ impl DrainPacer {
     }
 
     /// A pacer that counts a drain of `full_batch` items or more as full, and
-    /// waits at most `max_wait`. Keep `full_batch` at or below half the ring
+    /// caps the spin target at `max_wait`. Keep `full_batch` at or below half the ring
     /// capacity and any limit on a drain (see [`new`](Self::new)).
     ///
-    /// With `full_batch` 0 every drain is full, so it never waits; it still
-    /// yields after many empty drains.
+    /// A zero `full_batch` or [`Duration::ZERO`] disables timed spinning.
+    /// Both still yield after 64 consecutive empty drains. Scheduler delays
+    /// and spin overshoot are outside the cap.
     #[must_use]
     pub const fn with_limits(full_batch: usize, max_wait: Duration) -> Self {
         Self {
@@ -123,23 +131,21 @@ impl DrainPacer {
     /// 64 empty drains in a row it yields to the OS instead.
     #[inline]
     pub fn pace(&mut self, drained: usize) {
-        self.record(drained);
-        if self.empty_drains > Self::YIELD_AFTER {
-            crate::sync::yield_now();
-        } else if !self.wait.is_zero() {
-            // Timed, not a count of spin hints: one hint takes a few to over
-            // a hundred cycles depending on the CPU, and the maximum wait is
-            // a promise about time.
-            let start = Instant::now();
-            while start.elapsed() < self.wait {
-                crate::sync::spin_loop();
+        match self.record(drained) {
+            PaceAction::Continue => {}
+            PaceAction::Yield => crate::sync::yield_now(),
+            PaceAction::Spin(target) => {
+                let start = Instant::now();
+                while start.elapsed() < target {
+                    crate::sync::spin_loop();
+                }
             }
         }
     }
 
-    /// Updates `wait` and `empty_drains` for a drain of `drained` items.
+    /// Decide separately from executing so tests need no wall clock.
     #[inline]
-    fn record(&mut self, drained: usize) {
+    fn record(&mut self, drained: usize) -> PaceAction {
         self.empty_drains = if drained == 0 {
             self.empty_drains.saturating_add(1)
         } else {
@@ -158,6 +164,13 @@ impl DrainPacer {
                 .max(Self::MIN_WAIT)
                 .min(self.max_wait)
         };
+        if self.empty_drains > Self::YIELD_AFTER {
+            PaceAction::Yield
+        } else if self.wait.is_zero() {
+            PaceAction::Continue
+        } else {
+            PaceAction::Spin(self.wait)
+        }
     }
 }
 
@@ -203,14 +216,75 @@ mod tests {
     }
 
     #[test]
-    fn any_item_restarts_the_count_of_empty_drains() {
-        let mut pacer = DrainPacer::new(4096);
-        for _ in 0..=DrainPacer::YIELD_AFTER {
-            pacer.record(0);
+    fn yields_on_the_65th_empty_drain_and_resumes_on_progress() {
+        for (mut pacer, last) in [
+            (
+                DrainPacer::new(4096),
+                PaceAction::Spin(Duration::from_nanos(500)),
+            ),
+            (
+                DrainPacer::with_limits(0, Duration::MAX),
+                PaceAction::Continue,
+            ),
+            (
+                DrainPacer::with_limits(8, Duration::ZERO),
+                PaceAction::Continue,
+            ),
+        ] {
+            for _ in 0..63 {
+                pacer.record(0);
+            }
+            assert_eq!(pacer.record(0), last);
+            assert_eq!(pacer.record(0), PaceAction::Yield);
+            assert_eq!(pacer.record(0), PaceAction::Yield);
+            assert_eq!(pacer.record(1), last);
+            assert_eq!(pacer.record(0), last);
         }
-        assert!(pacer.empty_drains > DrainPacer::YIELD_AFTER);
-        pacer.record(1);
-        assert_eq!(pacer.empty_drains, 0);
+    }
+
+    #[test]
+    fn doubling_saturates_even_at_duration_max() {
+        let mut pacer = DrainPacer::with_limits(2, Duration::MAX);
+        for _ in 0..100 {
+            pacer.record(1);
+        }
+        assert_eq!(pacer.record(1), PaceAction::Spin(Duration::MAX));
+    }
+
+    #[test]
+    fn alternating_small_and_full_drains_recover_immediately() {
+        let mut pacer = DrainPacer::new(16);
+        for _ in 0..4 {
+            assert_eq!(pacer.record(7), PaceAction::Spin(Duration::from_nanos(64)));
+            assert_eq!(pacer.record(8), PaceAction::Continue);
+        }
+    }
+
+    #[test]
+    fn bounded_drains_stop_spinning_with_a_backlog() {
+        use crate::{Channel, Config};
+        let config = Config::new(12, 1, false);
+        let channel = Channel::<u32>::new(config);
+        let producer = channel.register().unwrap();
+        let mut consumer = channel.consumer().unwrap();
+        let limit = 32;
+        let mut pacer = DrainPacer::new(config.capacity().min(limit));
+        for _ in 0..4 {
+            pacer.record(consumer.consume_all_up_to(limit, |_| unreachable!()));
+        }
+        for i in 0..128 {
+            assert!(producer.push(i));
+        }
+        for target in [250, 125, 0, 0] {
+            let n = consumer.consume_all_up_to(limit, |_| {});
+            assert_eq!(n, limit);
+            let expected = if target == 0 {
+                PaceAction::Continue
+            } else {
+                PaceAction::Spin(Duration::from_nanos(target))
+            };
+            assert_eq!(pacer.record(n), expected);
+        }
     }
 
     #[test]
