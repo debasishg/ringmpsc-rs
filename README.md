@@ -121,18 +121,29 @@ Ranges: `main` SPSC (`throughput`) 7.28–8.89, heap ring 6.36–7.29, MPSC heap
 
 | Benchmark | Backoff | Paced | Change |
 |-----------|---------|-------|--------|
-| 1P, 1-slot reservations | 190 Melem/s | **404 Melem/s** | 2.12× |
-| 1P, 32-slot reservations | 870 Melem/s | **1.49 Gelem/s** | 1.71× |
-| 4P, 1-slot, 4K ring | 487 Melem/s | **782 Melem/s** | 1.61× |
-| 8P, 1-slot, 4K ring | 748 Melem/s | **974 Melem/s** | 1.30× |
-| 1P, 4096-slot reservations | 8.04 Gelem/s | **10.08 Gelem/s** | 1.25× |
-| 2P / 4P / 8P, 4096-slot | 18.30 / 15.09 / 10.81 Gelem/s | 18.30 / 15.19 / 10.84 Gelem/s | 1.00 / 1.01 / 1.00× |
-| 1P, 1-slot, 16-slot ring | **118 Melem/s** | 99 Melem/s | 0.84× |
-| Short idle latency (2–10 µs gaps, push until acknowledged) | **235 ns** | 424 ns | +189 ns |
+| 1P, 1-slot reservations | 172 Melem/s | **325 Melem/s** | 1.88× |
+| 1P, 32-slot reservations | 819 Melem/s | **1.36 Gelem/s** | 1.66× |
+| 4P, 1-slot, 4K ring | 425 Melem/s | **653 Melem/s** | 1.54× |
+| 8P, 1-slot, 4K ring | 621 Melem/s | **806 Melem/s** | 1.30× |
+| 1P, 4096-slot reservations | 7.76 Gelem/s | **9.71 Gelem/s** | 1.25× |
+| 2P / 4P / 8P, 4096-slot | 18.30 / 14.98 / 10.83 Gelem/s | 17.73 / 14.58 / 10.77 Gelem/s | 0.97 / 0.97 / 0.99× |
+| 1P, 4096-slot, each drain capped at 32 items | **3.53 Gelem/s** | 3.33 Gelem/s | 0.95× |
+| 1P, 1-slot, 16-slot ring | **118 Melem/s** | 91 Melem/s | 0.77× |
 
-Every run agreed with its median to within 8%, and the 1-slot and 32-slot rows, apart from the 16-slot ring, to within 2%. Two rows get worse: a 16-slot ring, which its producer fills during a wait, and the time to notice an item that arrives while the consumer is idle. The tables above predate #77, so their one-item rows are lower than the "Backoff" column here.
+Every run agreed with its median to within 6%, and the 1-slot and 32-slot rows to within 3%. The 2P, 4P and 8P ranges with 4096-slot reservations overlap, so those rows are level. The last two rows are costs: a 16-slot ring fills during a wait. Why capped drains lose 5% wasn't investigated; a drain that reaches the cap counts as full, so it doesn't lengthen the wait.
 
-The table records the original short-idle benchmark. The expanded `idle_latency` group also measures sustained idle (50–100 µs gaps), sparse traffic (0.5–2 ms), and a 32-push burst after 50–100 µs. Each exchange times the first push through acknowledgement of the final item. Alongside Criterion’s aggregate, the benchmark prints p50, p95 and p99 across individual exchanges including warm-up. The `polling/1P_drain_limit_32` case uses 4096-slot reservations and caps each drain at 32 items.
+Idle latency is the time from the first push until the consumer acknowledges the last item, after a random gap. Percentiles are over single exchanges, including warm-up; each is the median of the three rounds.
+
+| Gap before the push | Backoff p50 / p95 / p99 | Paced p50 / p95 / p99 |
+|---------------------|-------------------------|-----------------------|
+| 2–10 µs | 208 / 250 / 292 ns | 417 / 667 / 708 ns |
+| 50–100 µs | 208 / 250 / 375 ns | 208 / 291 / 333 ns |
+| 0.5–2 ms | 208 / 292 / 3417 ns | 208 / 292 / 3417 ns |
+| 50–100 µs, then 32 pushes | 250 / 334 / 500 ns | 250 / 792 / 792 ns |
+
+The pacer adds latency when an item arrives soon after the last one, and when a burst arrives after a pause: empty drains have raised the wait to its 500 ns maximum, so if the first drain catches only part of the burst, the rest waits that long. After a longer gap it has no effect on single items: by then both consumers are yielding to the OS between polls.
+
+These figures replace a first set measured with an earlier version of `throughput.rs`. Rewriting its idle benchmarks for #78 lowered the 1-slot and 32-slot rows by 5–20%, with and without the pacer, though the library was as fast as before: the new library with the old benchmark file gave the old figures. So compare these rows only with runs of the same benchmark file.
 
 #### Stack vs Heap (`--features stack-ring --bench stack_vs_heap`)
 

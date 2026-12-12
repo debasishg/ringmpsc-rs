@@ -28,7 +28,7 @@ enum PaceAction {
 /// inactivity the consumer yields to the scheduler, with no time bound.
 /// Use a plain [`Backoff`] to avoid pacing nonempty drains.
 ///
-/// Very small rings can lose throughput too: a 16-slot ring ran 16% slower
+/// Very small rings can lose throughput too: a 16-slot ring ran 23% slower
 /// paced on an M1, because its producer fills it during a wait.
 ///
 /// # Example
@@ -265,8 +265,8 @@ mod tests {
         use crate::{Channel, Config};
         let config = Config::new(12, 1, false);
         let channel = Channel::<u32>::new(config);
-        let producer = channel.register().unwrap();
-        let mut consumer = channel.consumer().unwrap();
+        let producer = channel.register().expect("first producer");
+        let mut consumer = channel.consumer().expect("only consumer");
         let limit = 32;
         let mut pacer = DrainPacer::new(config.capacity().min(limit));
         for _ in 0..4 {
