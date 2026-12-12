@@ -231,6 +231,25 @@ impl ConsumerLocal {
     }
 }
 
+/// What [`Ring::mbt_state`] reads. Not part of the public API.
+#[cfg(feature = "quint-mbt")]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RingMbtState {
+    /// The `head` atomic.
+    pub head: u64,
+    /// The `tail` atomic.
+    pub tail: u64,
+    /// The producer's cache of `head` (INV-SEQ-04).
+    pub cached_head: u64,
+    /// The consumer's cache of `tail` (INV-SEQ-04).
+    pub cached_tail: u64,
+    /// The producer's copy of `tail` (INV-SEQ-05).
+    pub producer_tail: u64,
+    /// The consumer's copy of `head` (INV-SEQ-05).
+    pub consumer_head: u64,
+}
+
 /// SPSC ring buffer - the core building block.
 ///
 /// A single-producer single-consumer ring buffer with lock-free operations.
@@ -425,6 +444,34 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         let head = self.consumer_local.head.with(|p| unsafe { *p });
         debug_assert_shadow_matches!("head", head, self.head.load(Ordering::Relaxed));
         head
+    }
+
+    /// The ring's own cursors, caches and private copies, read from the
+    /// fields themselves, for the Quint model-based tests
+    /// (`tests/quint_mbt.rs`, #62). Not part of the public API.
+    ///
+    /// # Safety
+    ///
+    /// No producer call and no consumer call on this ring may run during
+    /// this one: the caches and copies are plain cells that only the
+    /// producer (INV-SW-01) or only the consumer (INV-SW-02) may access.
+    /// An open reservation is fine.
+    #[cfg(feature = "quint-mbt")]
+    #[doc(hidden)]
+    #[must_use]
+    pub unsafe fn mbt_state(&self) -> RingMbtState {
+        // Safety: no producer or consumer call is running (this function's
+        // contract), so nothing else accesses the four cells (INV-SW-01,
+        // INV-SW-02).
+        let read = |cell: &UnsafeCell<u64>| cell.with(|p| unsafe { *p });
+        RingMbtState {
+            head: self.head.load(Ordering::Acquire),
+            tail: self.tail.load(Ordering::Acquire),
+            cached_head: read(&self.producer_local.cached_head),
+            cached_tail: read(&self.consumer_local.cached_tail),
+            producer_tail: read(&self.producer_local.tail),
+            consumer_head: read(&self.consumer_local.head),
+        }
     }
 
     /// Returns the current number of items in the ring.

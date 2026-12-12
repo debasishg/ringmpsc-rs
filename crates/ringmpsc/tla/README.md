@@ -146,11 +146,11 @@ Both backends use the same `.qnt` specs as input. Use them together for compleme
 | Parameter | Default | Effect |
 |-----------|---------|--------|
 | `CAPACITY` | 4 | Ring buffer size |
-| `MAX_ITEMS` | 8 | Total items to produce (bounds state space) |
+| `MAX_ITEMS` | 24 | Total items to produce (bounds state space) |
 
 **Tradeoffs:**
 - Larger values → more thorough checking, exponentially more states
-- `CAPACITY=4, MAX_ITEMS=8` checks about 4,000 states in under a second
+- `CAPACITY=4, MAX_ITEMS=24` checks about 38,000 states in about a second (about 4,000 with `MAX_ITEMS=8`). 24 items is six laps of the buffer, which the model-based tests need to reuse each slot several times
 
 ## Model-Based Testing
 
@@ -167,7 +167,7 @@ The driver:
 2. Since Quint 0.31.0, the Rust backend handles `--mbt` natively — faster trace generation
 3. Each trace (sequence of named actions + state snapshots) is deserialized automatically
 4. The `switch!` macro dispatches each action to the corresponding `Ring<T>` operation
-5. After each step, `quint-connect` compares the driver's state with the spec's expected state
+5. After each step, `quint-connect` compares the ring's state with the spec's expected state (cursors and caches are read from the ring through `Ring::mbt_state`)
 
 ## Quint ↔ TLA+ Mapping
 

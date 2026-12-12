@@ -58,7 +58,7 @@ Solid arrows mean the tool checks that artifact directly. Dashed arrows mean the
 | Tool | Question it answers | Checks against | Scope | Proof or evidence? |
 |---|---|---|---|---|
 | **Quint**, `quint run` | Does a random walk of the protocol ever break an invariant? | `RingSPSC.qnt` | the model | evidence |
-| **Quint** + TLC / Apalache | Does *any* reachable state break it? | `RingSPSC.qnt` | the model, `CAPACITY = 4`, `MAX_ITEMS = 8` | proof, for that bound |
+| **Quint** + TLC / Apalache | Does *any* reachable state break it? | `RingSPSC.qnt` | the model, `CAPACITY = 4`, `MAX_ITEMS = 24` | proof, for that bound |
 | **Quint** liveness | If the consumer keeps running, does every item get consumed, and does a producer waiting on a stale cache get space? | `RingSPSCLiveness.qnt` | the model, bounded | proof, for that bound |
 | **Quint**, channel | Can registration race `close`, or can a parked consumer miss a wake-up, even with stores delayed in a store buffer? | `ChannelMPSC.qnt`, `ChannelMPSCLiveness.qnt` | the model, 3 producers, 2 rings, 2 items each | proof, for that bound |
 | **Verus** protocol | Are the invariants inductive, so they hold for every capacity and history? | `protocol.rs` | the model, unbounded | proof |

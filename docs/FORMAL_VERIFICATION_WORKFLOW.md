@@ -193,7 +193,7 @@ RingSPSC.qnt ──▶ quint run --mbt ──▶ ITF traces ──▶ quint-conn
 ### State Struct (deserialized from ITF traces)
 
 The `RingSPSCState` struct is automatically deserialized from Quint's ITF trace output.
-After each step, `quint-connect` compares the driver's state with the expected trace state:
+After each step, `quint-connect` compares the ring's state, as the driver reads it, with the expected trace state:
 
 > **Simplified.** The actual struct also has `reserved`, `written`, `initialized`, `closed` and
 > `close_bound`. See [quint_mbt.rs](../crates/ringmpsc/tests/quint_mbt.rs) for the full implementation.
@@ -212,11 +212,13 @@ struct RingSPSCState {
 
 impl State<RingSPSCDriver> for RingSPSCState {
     fn from_driver(driver: &RingSPSCDriver) -> Result<Self> {
+        // Read from the real ring's fields, not tracked by the driver (#62).
+        let ring = driver.ring_state();
         Ok(RingSPSCState {
-            head: driver.head as i64,
-            tail: driver.tail as i64,
-            cached_head: driver.cached_head as i64,
-            cached_tail: driver.cached_tail as i64,
+            head: ring.head as i64,
+            tail: ring.tail as i64,
+            cached_head: ring.cached_head as i64,
+            cached_tail: ring.cached_tail as i64,
             items_produced: driver.items_produced as i64,
         })
     }
@@ -238,22 +240,20 @@ impl Driver for RingSPSCDriver {
             init => { *self = Self::default(); },
 
             producerReserve(n: i64, partial: bool) => {
-                // The real reservation's length must equal the spec's `reserved`.
-                self.reserved = self.real_reserve(n as u64, partial);
+                // Its length is then compared with the spec's `reserved`.
+                self.producer.reserve(n as usize, partial);
             },
 
             producerCommit => {
                 let r = self.producer.reservation.take().expect("a reservation is open");
                 assert_eq!(r.commit() as u64, self.written, "commit publishes what was written");
-                self.tail += self.written;
-                self.reserved = 0;
                 self.written = 0;
             },
 
             consumerDrain(max: i64) => {
-                let got = self.consumer.consume_all_up_to(max as usize, |_| {}) as u64;
-                assert_eq!(got, (self.tail - self.head).min(max as u64));
-                self.head += got;
+                let mut out = Vec::new();
+                self.consumer.consume_all_up_to(max as usize, |&item| out.push(item));
+                self.consumed(&out); // each value is the next one pushed
             },
 
             // ... producerWrite, close, consumerRecv ...
@@ -281,7 +281,7 @@ fn simulation() { /* uses runtime_seed() for reproducibility */ }
     step = "stepLateClose",
     seed = "1729",
     max_samples = 20,
-    max_steps = 40
+    max_steps = 150
 )]
 fn simulation_deep() -> impl Driver {
     RingSPSCDriver::default()

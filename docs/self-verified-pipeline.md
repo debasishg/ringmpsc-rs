@@ -130,7 +130,7 @@ module RingSPSC {
     // Note: Quint uses `val` (not `const`), and `head`/`tail` are
     // reserved built-in names (list ops) since v0.30.0, so we use `hd`/`tl` instead.
     val CAPACITY = 4
-    val MAX_ITEMS = 8
+    val MAX_ITEMS = 24
 
     var hd: int       // consumer read position (head)
     var tl: int       // producer write position (tail)
@@ -504,7 +504,7 @@ Here we summarize the key ideas:
 
 1. **State** (`RingSPSCState`): Mirrors Quint's state variables (`hd`, `tl`, `cached_head`, etc.)
    with `#[serde(rename)]` attributes bridging the naming gap. Deserialized from ITF traces
-   **and** constructed from the driver — `quint-connect` compares both automatically at every step.
+   **and** constructed from the real ring's fields (`Ring::mbt_state`) — `quint-connect` compares both automatically at every step.
 
 2. **Driver** (`RingSPSCDriver`): Wraps the real `Ring<u64>` and uses `quint-connect`'s `switch!`
    macro to dispatch each Quint action (`producerWrite`, `consumerAdvance`, etc.) to the

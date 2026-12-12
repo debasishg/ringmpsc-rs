@@ -131,7 +131,9 @@ This is strictly stronger: it catches not only invariant violations but also cas
 ### 3.1 The State: Deserialized from Quint ITF Traces
 
 The `RingSPSCState` struct mirrors the Quint state variables and is both deserialized from ITF
-traces **and** constructed from the driver's internal tracking. After each step, `quint-connect`
+traces **and** constructed from the driver. Since #62 the cursors and caches are read from the real ring
+(`Ring::mbt_state`, only with the `quint-mbt` feature); earlier drivers compared the model with counters
+they updated themselves, so a cache that was never refreshed went unnoticed. After each step, `quint-connect`
 compares both automatically — no hand-written invariant check is needed.
 
 > For the full `RingSPSCState` and `State::from_driver()` implementation, see
@@ -160,7 +162,7 @@ to dispatch each Quint action to the corresponding `Ring<T>` operation.
 
 > For a sketch of `Driver::step`, see
 > [FORMAL_VERIFICATION_WORKFLOW.md §3 — Driver](FORMAL_VERIFICATION_WORKFLOW.md#driver-connects-the-real-ring-to-quint-actions).
-> The actual driver handles all seven actions of `step` and `stepLateClose`.
+> The actual driver handles all seven actions of `step`, `stepLateClose` and `stepProducerHeavy`.
 
 Key observations:
 
@@ -233,7 +235,7 @@ reproducible coverage. Each invocation is just **3 lines of Rust** — the frame
 trace generation, deserialization, action dispatch, and state comparison automatically. See
 [FORMAL_VERIFICATION_WORKFLOW.md §3 — Automated Trace Generation](FORMAL_VERIFICATION_WORKFLOW.md#automated-trace-generation)
 for the canonical examples (`simulation_deep` with seed `1729`, `simulation_seed_variation`
-with seed `314159`).
+with seed `314159`, `simulation_full_ring` with seed `2718`).
 
 #### Verbose Tracing
 
@@ -285,9 +287,8 @@ QUINT_VERBOSE=1 cargo test -p ringmpsc-rs --test quint_mbt \
     --features quint-mbt --release -- --nocapture
 
 # Reproduce a specific failing trace with a fixed seed
-# NOTE: QUINT_SEED only affects the `simulation` test. The `simulation_deep`
-# and `simulation_seed_variation` tests have seeds hardcoded in their
-# #[quint_run] attributes.
+# NOTE: QUINT_SEED only affects the `simulation` test. The other tests
+# have seeds hardcoded in their #[quint_run] attributes.
 QUINT_SEED=42 cargo test -p ringmpsc-rs --test quint_mbt \
     --features quint-mbt --release
 ```
