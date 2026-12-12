@@ -270,9 +270,35 @@ Ranges: `main` MPSC stack 4P 16.69–19.99, 8P 15.78–19.88 Gelem/s (one low ro
 
 Only the one-thread `push` row gained here: 6.89× (2.98× on the M1), every run within 1% of its median. Unlike on the M1, the rows where two cores pass one item at a time did not gain. 1-slot SPSC came out level (ranges overlap), and both contention rows fell. Three more alternating rounds of the contention rows alone agreed: `main` 4P 358–364, 8P 794–824; shadow indices 4P 344–357, 8P 695–802 Melem/s. Over all six rounds the 4P ranges don't overlap, so the 4% drop there looks real. The 8P drop (about 10%) is larger but noisier. The large-batch SPSC and MPSC rows moved by 4% or less either way. The tables above predate this change.
 
-**Why contention fell here.** These rows don't measure backoff: at 4P, under 10 of 400k pushes per round find the ring full. What limits them is the consumer, which polls every ring without pausing and takes the producers' `tail` and buffer lines each time. Make it poll less often and both trees get faster, by up to 3×. With the polling period fixed, this PR is 7% slower than `main` at 300 ns, level at 500 ns and 3–11% faster at 1–3 µs. So the PR doesn't make the work slower; it changes the timing of the consumer's polls. One cause is a load the producer still does on every commit in release builds: `commit_internal` loads `head` (#60 item 6), only a `debug_assert` uses the value, and the compiler keeps the load anyway (`ldr xzr` in the disassembly). Removing that load on top of this PR made contention level with `main` (4P 357 against 361, 8P 846 against 846 Melem/s) and 1-slot SPSC 4.4× faster (78.6 Melem/s). But MPSC 2P fell 10–12%: heap 11.49 → 10.11 and stack 11.08 → 10.02 Gelem/s, four alternating rounds each, ranges not overlapping. Removing the same load from `main` drops contention 4P to 66 Melem/s, the collapse #60 saw. So the load stays for now and goes with the polling helper, together with item 7. The full-ring count, the polling figures and the 66 come from a separate probe benchmark with its own counters; the figures with the load removed from this PR are criterion medians. How the load paces the consumer is inferred, not measured.
+**Why contention fell here.** These rows don't measure backoff: at 4P, under 10 of 400k pushes per round find the ring full. What limits them is the consumer, which polls every ring without pausing and takes the producers' `tail` and buffer lines each time. Make it poll less often and both trees get faster, by up to 3×. With the polling period fixed, this PR is 7% slower than `main` at 300 ns, level at 500 ns and 3–11% faster at 1–3 µs. So the PR doesn't make the work slower; it changes the timing of the consumer's polls. One cause is a load the producer still does on every commit in release builds: `commit_internal` loads `head` (#60 item 6), only a `debug_assert` uses the value, and the compiler keeps the load anyway (`ldr xzr` in the disassembly). Removing that load on top of this PR made contention level with `main` (4P 357 against 361, 8P 846 against 846 Melem/s) and 1-slot SPSC 4.4× faster (78.6 Melem/s). But MPSC 2P fell 10–12%: heap 11.49 → 10.11 and stack 11.08 → 10.02 Gelem/s, four alternating rounds each, ranges not overlapping. Removing the same load from `main` drops contention 4P to 66 Melem/s, the collapse #60 saw. So the load stays. Measured again on top of `DrainPacer` ([#80](https://github.com/debasishg/ringmpsc-rs/pull/80)), removing it left paced 1-slot SPSC level and still cost MPSC 2P 5% (heap) and 9% (stack), so #60 dropped item 6, and item 7 with it. The full-ring count, the polling figures and the 66 come from a separate probe benchmark with its own counters; the figures with the load removed from this PR are criterion medians. How the load paces the consumer is inferred, not measured.
 
 **Why the M1 differs.** With one thread, `main`'s push costs about the same on both machines (6.85 ns per item on the M1, 6.31 here). Under contention, `main` on the M1 ran 5–7× slower than here (4P 64 against 361, 8P 113 against 795 Melem/s), and this PR brought the M1 up to about this machine's level. So on the M1 the owner's reload was the bottleneck under contention, and on this machine it wasn't. A likely reason, not measured: the M1 can't answer the reload until its Release store has completed, and under contention each such store first has to win the line back from the consumer's core. The M1 also has only 4 performance cores, so the 4P and 8P runs put threads on efficiency cores, and the 8P run has more threads than cores.
+
+#### Consumer pacing (#60)
+
+The same benchmarks as under the M1 heading. Medians of three rounds at `dd5ed66`, the Base column of a `crates/ringmpsc/scripts/bench-ab.sh` run ([#80](https://github.com/debasishg/ringmpsc-rs/pull/80)).
+
+| Benchmark | Backoff | Paced | Change |
+|-----------|---------|-------|--------|
+| 1P, 1-slot reservations | 18 Melem/s | **444 Melem/s** | 25× |
+| 1P, 32-slot reservations | 524 Melem/s | **1.01 Gelem/s** | 1.92× |
+| 4P, 1-slot, 4K ring | 359 Melem/s | **1.20 Gelem/s** | 3.33× |
+| 8P, 1-slot, 4K ring | 744 Melem/s | **1.10 Gelem/s** | 1.48× |
+| 1P, 4096-slot reservations | 12.67 Gelem/s | 12.68 Gelem/s | 1.00× |
+| 2P / 4P / 8P, 4096-slot | 19.56 / 21.58 / 22.43 Gelem/s | 19.62 / 21.48 / 22.40 Gelem/s | 1.00 / 1.00 / 1.00× |
+| 1P, 4096-slot, each drain capped at 32 items | 4.70 Gelem/s | 4.55 Gelem/s | 0.97× |
+| 1P, 1-slot, 16-slot ring | 26 Melem/s | **76 Melem/s** | 2.92× |
+
+Every paced run was within 5% of its median. Without the pacer the 1-slot rows vary more: 17–19 (1P), 346–390 (4P), 728–808 (8P) and 23–26 Melem/s (16-slot ring). The capped-drain ranges overlap (4.61–4.76 and 4.45–4.67 Gelem/s). The pacer gains more here than on the M1 with 1-slot reservations, and the 16-slot ring, which it slows by 23% there, runs 2.9× faster here.
+
+| Gap before the push | Backoff p50 / p95 / p99 | Paced p50 / p95 / p99 |
+|---------------------|-------------------------|-----------------------|
+| 2–10 µs | 208 / 250 / 291 ns | 375 / 625 / 666 ns |
+| 50–100 µs | 208 / 250 / 500 ns | 208 / 250 / 375 ns |
+| 0.5–2 ms | 208 / 250 / 375 ns | 208 / 250 / 584 ns |
+| 50–100 µs, then 32 pushes | 167 / 708 / 1125 ns | 208 / 750 / 792 ns |
+
+As on the M1, the pacer's clearest latency cost is for items that arrive 2–10 µs apart.
 
 #### Stack vs Heap (`--features stack-ring --bench stack_vs_heap`)
 
