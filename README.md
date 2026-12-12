@@ -219,6 +219,27 @@ Ranges: `main` 32 off 499–555, 32 on 301–347, 1 off 15.7–18.0; #71 32 off 
 
 The other `throughput` and `drain` rows moved by less than 6% between the two, except Batch 16384 (+6.3%, 14.44 → 15.34 Gelem/s, ranges not overlapping) and contention 8P (−8.6%, ranges 572–984 and 569–797 Melem/s). Both contention rows fell to about half in the third round on both sides (4P 129 and 139 Melem/s), so they are noisy here too. The `main` medians are within 3% of the tables above, except MPSC 2P (−4%) and contention (4P −7%, 8P −10%), so the tables stand.
 
+#### Shadow indices (#60)
+
+The same change and method as under the M1 heading: medians of three rounds, alternating `main` at `4283a1b` and the shadow-indices PR at `bc24807`, with the first of each pair swapped every round. `main`'s tree ran the PR's `throughput.rs`, which adds `push/single_thread`.
+
+| Benchmark | `main` | Shadow indices | Change |
+|-----------|--------|----------------|--------|
+| `push`, one thread (push 1024, then drain) | 158 Melem/s | **1.09 Gelem/s** | 6.89× |
+| SPSC, 1-slot reservations (`metrics/batch_1/off`) | 17.0 Melem/s | 16.1 Melem/s | 0.95× |
+| SPSC, 32-slot reservations (`metrics/batch_32/off`) | 516 Melem/s | 514 Melem/s | 1.00× |
+| Contention, 4P small ring | 361 Melem/s | 347 Melem/s | 0.96× |
+| Contention, 8P small ring | 795 Melem/s | 714 Melem/s | 0.90× |
+| SPSC (heap, `throughput`) | 13.46 Gelem/s | 13.96 Gelem/s | 1.04× |
+| SPSC heap ring (`stack_vs_heap`) | 8.53 Gelem/s | 8.83 Gelem/s | 1.03× |
+| SPSC stack ring (`stack_vs_heap`) | 9.64 Gelem/s | 10.03 Gelem/s | 1.04× |
+| MPSC heap 2P / 4P / 8P | 11.22 / 21.35 / 19.40 Gelem/s | 11.48 / 21.66 / 19.17 Gelem/s | 1.02 / 1.01 / 0.99× |
+| MPSC stack 2P / 4P / 8P | 10.89 / 19.74 / 19.61 Gelem/s | 11.13 / 20.09 / 19.13 Gelem/s | 1.02 / 1.02 / 0.98× |
+
+Ranges: `main` MPSC stack 4P 16.69–19.99, 8P 15.78–19.88 Gelem/s (one low round each); contention `main` 4P 353.5–362.2, 8P 744.6–814.2, shadow indices 4P 324.5–351.2, 8P 653.9–762.9 Melem/s. Every other row agreed with its median to within 10%.
+
+Only the one-thread `push` row gained here: 6.89× (2.98× on the M1), every run within 1% of its median. Unlike on the M1, the rows where two cores pass one item at a time did not gain. 1-slot SPSC came out level (ranges overlap), and both contention rows fell. Three more alternating rounds of the contention rows alone agreed: `main` 4P 358–364, 8P 794–824; shadow indices 4P 344–357, 8P 695–802 Melem/s. Over all six rounds the 4P ranges don't overlap, so the 4% drop there looks real. The 8P drop (about 10%) is larger but noisier. Why these rows fell wasn't profiled. The large-batch SPSC and MPSC rows moved by 4% or less either way. The tables above predate this change.
+
 #### Stack vs Heap (`--features stack-ring --bench stack_vs_heap`)
 
 | Benchmark | Heap | Stack | Stack ÷ Heap | Old method (heap / stack) |
