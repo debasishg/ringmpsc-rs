@@ -122,6 +122,22 @@ let consumed = consumer.consume_all(|item| {
 });
 ```
 
+### Pacing a busy consumer
+
+When producers commit a few items at a time, a consumer that drains in a tight loop gets one or two items per drain and keeps taking the producers' cache lines. `DrainPacer` waits between drains while they come back small, so batches build up:
+
+```rust
+use ringmpsc_rs::DrainPacer;
+
+let mut pacer = DrainPacer::new(config.capacity());
+while !done {
+    let n = consumer.consume_all(|item| handle(item));
+    pacer.pace(n); // after every drain, empty ones included
+}
+```
+
+On an M1 this moved 1-slot SPSC from 190 to 404 Melem/s. A 16-slot ring ran 16% slower. The default 500 ns cap applies to the spin target. Actual delays can be longer due to clock resolution, spin hints, or scheduling. After 64 consecutive empty drains, the pacer yields on each further empty drain, even with a zero spin target. For `consume_all_up_to(max, ..)`, use `DrainPacer::new(config.capacity().min(max))`. See "Consumer pacing" in the [workspace README](../../README.md) for the figures.
+
 ## Configuration
 
 ```rust

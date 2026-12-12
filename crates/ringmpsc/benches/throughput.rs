@@ -1,8 +1,9 @@
 //! `Channel` throughput: single-thread `push`, and threaded SPSC, MPSC,
 //! consumer batch sizes, 64-byte items, and single-item pushes into a small
-//! ring.
+//! ring, plus a paced consumer (`DrainPacer`) against one that only backs off,
+//! and its latency when idle.
 //!
-//! Every consumer adds its items into a checksum that is checked against
+//! Throughput consumers add their items into a checksum that is checked against
 //! what the producers sent, and only the transfer is timed, not spawning or
 //! joining threads (see `common/mod.rs`, #60). Waiting threads back off
 //! (spin, then yield) instead of spinning. Figures recorded before those
@@ -12,10 +13,13 @@
 
 mod common;
 
-use common::{expected_checksum, timed_round, Checksum};
+use common::{expected_checksum, timed_round, timed_round_with, Checksum};
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use ringmpsc_rs::{Backoff, Channel, Config, Producer};
-use std::time::Duration;
+use ringmpsc_rs::{Backoff, Channel, Config, DrainPacer, Producer};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 const MSG_PER_PRODUCER: u64 = 10_000_000; // 10M messages per producer
 const BATCH_SIZE: usize = 4096; // Batch size for zero-copy operations
@@ -42,6 +46,7 @@ fn produce_u32(mut producer: Producer<u32>, base: u64, count: u64, batch: usize)
 /// Runs `iters` rounds of `producers` producers sending `per_producer` items
 /// each in batches of `batch`, drained with `consume_all_up_to(drain_max)`
 /// (`None`: `consume_all`), and returns the time spent in the transfers.
+/// The consumer backs off after empty drains only.
 fn time_u32_rounds(
     iters: u64,
     config: Config,
@@ -49,6 +54,20 @@ fn time_u32_rounds(
     per_producer: u64,
     batch: usize,
     drain_max: Option<usize>,
+) -> Duration {
+    time_u32_rounds_with(iters, config, producers, per_producer, batch, drain_max, false)
+}
+
+/// [`time_u32_rounds`]; with `paced`, the consumer waits with a
+/// [`DrainPacer`] instead of backing off.
+fn time_u32_rounds_with(
+    iters: u64,
+    config: Config,
+    producers: usize,
+    per_producer: u64,
+    batch: usize,
+    drain_max: Option<usize>,
+    paced: bool,
 ) -> Duration {
     let total = per_producer * producers as u64;
     let mut elapsed = Duration::ZERO;
@@ -65,10 +84,17 @@ fn time_u32_rounds(
 
         let mut consumer = channel.consumer().expect("no other consumer exists");
         let mut sum = Checksum::default();
-        let (time, received) = timed_round(senders, total, || match drain_max {
+        let drain = || match drain_max {
             Some(max) => consumer.consume_all_up_to(max, |v| sum.add(*v)),
             None => consumer.consume_all(|v| sum.add(*v)),
-        });
+        };
+        let (time, received) = if paced {
+            let largest = drain_max.unwrap_or(usize::MAX);
+            let mut pacer = DrainPacer::new(config.capacity().min(largest));
+            timed_round_with(senders, total, drain, |n| pacer.pace(n))
+        } else {
+            timed_round(senders, total, drain)
+        };
         assert_eq!(received, total, "a producer stopped early");
         assert_eq!(
             sum,
@@ -254,6 +280,181 @@ fn bench_push(c: &mut Criterion) {
     group.finish();
 }
 
+/// [`DrainPacer`] against backing off after empty drains only (#60), over
+/// small and large reservations, and a 16-slot ring, where a full batch is
+/// far below the pacer's usual 1024.
+fn bench_polling(c: &mut Criterion) {
+    let mut group = c.benchmark_group("polling");
+
+    // (name, config, producers, items per producer, slots per reservation)
+    let cases = [
+        ("1P_batch_1", Config::new(16, 1, false), 1usize, 2_000_000u64, 1usize),
+        ("1P_batch_32", Config::new(16, 1, false), 1, 2_000_000, 32),
+        ("4P_batch_1", Config::new(12, 16, false), 4, 100_000, 1),
+        ("8P_batch_1", Config::new(12, 16, false), 8, 100_000, 1),
+        ("1P_batch_4096", Config::new(16, 1, false), 1, MSG_PER_PRODUCER, BATCH_SIZE),
+        ("2P_batch_4096", Config::new(16, 16, false), 2, MSG_PER_PRODUCER, BATCH_SIZE),
+        ("4P_batch_4096", Config::new(16, 16, false), 4, MSG_PER_PRODUCER, BATCH_SIZE),
+        ("8P_batch_4096", Config::new(16, 16, false), 8, MSG_PER_PRODUCER, BATCH_SIZE),
+        ("16_slot_ring", Config::new(4, 1, false), 1, 1_000_000, 1),
+    ];
+    for (name, config, producers, per_producer, batch) in cases {
+        group.throughput(Throughput::Elements(per_producer * producers as u64));
+        for paced in [false, true] {
+            let id = format!("{name}/{}", if paced { "paced" } else { "backoff" });
+            group.bench_function(id, |b| {
+                b.iter_custom(|iters| {
+                    time_u32_rounds_with(iters, config, producers, per_producer, batch, None, paced)
+                });
+            });
+        }
+    }
+
+    let count = 2_000_000;
+    group.throughput(Throughput::Elements(count));
+    for paced in [false, true] {
+        let policy = if paced { "paced" } else { "backoff" };
+        group.bench_function(BenchmarkId::new("1P_drain_limit_32", policy), |b| {
+            b.iter_custom(|iters| {
+                time_u32_rounds_with(
+                    iters,
+                    Config::new(16, 1, false),
+                    1,
+                    count,
+                    4096,
+                    Some(32),
+                    paced,
+                )
+            });
+        });
+    }
+    group.finish();
+}
+
+/// Signal shutdown even if the producer panics inside Criterion.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+const ACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn wait_for_ack(acked: &AtomicU64, sent: u64, start: Instant, handle: &thread::JoinHandle<()>) {
+    let mut spins = 0u32;
+    while acked.load(Ordering::Acquire) < sent {
+        std::hint::spin_loop();
+        spins = spins.wrapping_add(1);
+        // Keep clock and thread checks off the usual acknowledgement path.
+        if spins.is_multiple_of(4096) {
+            assert!(
+                !handle.is_finished(),
+                "consumer exited before acknowledging item {sent}"
+            );
+            assert!(
+                start.elapsed() < ACK_TIMEOUT,
+                "timed out waiting for item {sent}"
+            );
+        }
+    }
+}
+
+/// Time from the first push through acknowledgement of the entire burst.
+/// Random gaps keep pushes from falling into step with the consumer's polls.
+fn bench_idle_latency(c: &mut Criterion) {
+    let mut group = c.benchmark_group("idle_latency");
+    // (case, minimum gap in ns, gap range in ns, pushes per exchange)
+    for (case, min_gap, spread, burst) in [
+        ("short", 2_000, 8_000u32, 1),
+        ("sustained", 50_000, 50_000, 1),
+        ("sparse", 500_000, 1_500_000, 1),
+        ("burst_32", 50_000, 50_000, 32),
+    ] {
+        for paced in [false, true] {
+            let policy = if paced { "paced" } else { "backoff" };
+            let mut samples = Vec::new();
+            group.bench_function(BenchmarkId::new(case, policy), |b| {
+                let config = Config::new(12, 1, false);
+                let channel = Channel::<u32>::new(config);
+                let producer = channel.register().expect("register producer");
+                let mut consumer = channel.consumer().expect("no other consumer exists");
+                let acked = Arc::new(AtomicU64::new(0));
+                let stop = StopOnDrop(Arc::new(AtomicBool::new(false)));
+                let (ready, started) = std::sync::mpsc::sync_channel(1);
+                let handle = {
+                    let (acked, stop) = (Arc::clone(&acked), Arc::clone(&stop.0));
+                    thread::spawn(move || {
+                        let mut received = 0u64;
+                        let mut backoff = Backoff::new();
+                        let mut pacer = DrainPacer::new(config.capacity());
+                        ready.send(()).expect("producer still waiting");
+                        while !stop.load(Ordering::Relaxed) {
+                            let n = consumer.consume_all(|v| {
+                                std::hint::black_box(*v);
+                            });
+                            if n > 0 {
+                                received += n as u64;
+                                acked.store(received, Ordering::Release);
+                            }
+                            if paced {
+                                pacer.pace(n);
+                            } else if n > 0 {
+                                backoff.reset();
+                            } else {
+                                backoff.snooze();
+                            }
+                        }
+                    })
+                };
+                started
+                    .recv_timeout(ACK_TIMEOUT)
+                    .expect("consumer failed to start");
+                let mut sent = 0u64;
+                let mut seed = 1u32;
+                b.iter_custom(|iters| {
+                    let mut elapsed = Duration::ZERO;
+                    for _ in 0..iters {
+                        // xorshift32
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        let gap = Duration::from_nanos(min_gap + u64::from(seed % spread));
+                        let idle = Instant::now();
+                        while idle.elapsed() < gap {
+                            std::hint::spin_loop();
+                        }
+                        let start = Instant::now();
+                        for _ in 0..burst {
+                            assert!(producer.push(1), "ring full or closed");
+                        }
+                        sent += burst;
+                        wait_for_ack(&acked, sent, start, &handle);
+                        let latency = start.elapsed();
+                        elapsed += latency;
+                        samples.push(latency);
+                    }
+                    elapsed
+                });
+                drop(stop);
+                handle.join().expect("consumer thread");
+            });
+            // Criterion also calls the routine during warm-up. Skip filtered
+            // cases and single-exchange smoke tests.
+            if samples.len() >= 100 {
+                samples.sort_unstable();
+                let percentile = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1];
+                println!(
+                    "idle_latency/{case}/{policy} ({} exchanges including warm-up): p50 {:?}, p95 {:?}, p99 {:?}",
+                    samples.len(), percentile(50), percentile(95), percentile(99)
+                );
+            }
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_push,
@@ -262,6 +463,8 @@ criterion_group!(
     bench_batch_sizes,
     bench_zero_copy,
     bench_contention,
-    bench_metrics
+    bench_metrics,
+    bench_polling,
+    bench_idle_latency
 );
 criterion_main!(benches);

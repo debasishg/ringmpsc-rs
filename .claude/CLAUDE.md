@@ -18,7 +18,7 @@ Lock-free Rust workspace built on **ring decomposition** (each producer owns a d
 **Edition**: 2021 (most crates). **Resolver**: 2. **Toolchain**: Rust 1.100.0, pinned in `rust-toolchain.toml` (Verus, Charon and Miri use their own).
 
 ### Key Source Files (ringmpsc)
-`ring.rs` (core SPSC), `channel.rs` (MPSC), `stack_ring.rs` / `stack_channel.rs` (stack variants), `numa.rs`, `allocator.rs`, `invariants.rs`, `reservation.rs`, `window.rs` (pure index/window arithmetic, proved in Lean; rerun `crates/ringmpsc/lean/scripts/check.sh` after changing it).
+`ring.rs` (core SPSC), `channel.rs` (MPSC), `stack_ring.rs` / `stack_channel.rs` (stack variants), `numa.rs`, `allocator.rs`, `invariants.rs`, `reservation.rs`, `pacer.rs` (opt-in consumer pacing), `window.rs` (pure index/window arithmetic, proved in Lean; rerun `crates/ringmpsc/lean/scripts/check.sh` after changing it).
 
 ## Development Commands
 
