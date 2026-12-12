@@ -19,12 +19,14 @@ cargo +nightly miri test -p ringmpsc-rs --features stack-ring --test consume_pan
 ```
 Miri interprets Rust MIR to detect use-after-free, out-of-bounds reads, invalid `MaybeUninit` access, and data races. Requires nightly toolchain. `consume_panic_tests` panics inside consume handlers over `Box`-owning items, so a double drop on unwind (INV-DROP-03) shows up as a double free.
 
-**Step 3 — Miri, threaded StackRing / StackChannel**
+**Step 3 — Miri, producer and consumer overlapping**
 ```
+MIRIFLAGS="-Zmiri-preemption-rate=0.1" \
+  cargo +nightly miri test -p ringmpsc-rs --test miri_overlap_test
 MIRIFLAGS="-Zmiri-preemption-rate=0.1" \
   cargo +nightly miri test -p ringmpsc-rs --features stack-ring --test miri_stack_overlap_test
 ```
-Runs a `StackRing` and a `StackChannel` producer concurrently with their consumer (a few seconds under Miri). The preemption rate makes Miri switch threads often enough for the two to overlap.
+Runs a `Channel`, a `StackRing` and a `StackChannel` producer concurrently with their consumer (about half a minute under Miri). `miri_overlap_test` checks that neither side still borrows slots it has handed over (INV-RES-04). The preemption rate makes Miri switch threads often enough for the two to overlap.
 
 Run all four steps even if one fails, and report each step's exit status separately. If any fails, show its full error output and identify which invariant (`INV-*`) the failure relates to if determinable.
 

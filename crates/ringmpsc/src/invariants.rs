@@ -241,6 +241,16 @@ macro_rules! debug_assert_initialized_read {
 // here so an audit against the spec still finds INV-RES-03.
 
 // =============================================================================
+// INV-RES-04: No Borrow Outlives the Hand-Off
+// =============================================================================
+
+// INV-RES-04 has no runtime assertion: whether a reference is still live can't
+// be tested from inside the program. `Reservation` stores a raw pointer to its
+// slots and `recv` ends its borrow before it stores `head`. Miri checks both
+// in `tests/miri_overlap_test.rs`. Listed here so an audit against the spec
+// finds it.
+
+// =============================================================================
 // INV-CH-03: Per-Producer FIFO (consumption count tracking)
 // =============================================================================
 

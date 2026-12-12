@@ -242,10 +242,21 @@ A `Reservation` must either:
 
 ### INV-RES-03: Pointer Validity
 The raw `ring_ptr` in `Reservation` is valid for lifetime `'a` because:
-1. The slice borrows from Ring's buffer with `'a`
+1. The reservation borrows the Ring for `'a` (its `_borrow` marker)
 2. Producer holds `Arc<Ring<T>>`, ensuring Ring outlives Reservation
 
-**Location**: [src/reservation.rs#L38-L62](../src/reservation.rs#L38-L62)
+**Location**: [src/reservation.rs](src/reservation.rs)
+
+### INV-RES-04: No Borrow Outlives the Hand-Off
+Storing `tail` hands the committed slots to the consumer, and storing `head` hands the read slots back to the producer. The other side may access them from that store on, so no reference to them may still be live when it runs.
+
+A reference passed to a function, even inside a struct or to a closure, counts as live until that function returns, whether or not it is used again. So a function must not store the index while one of its arguments holds a reference to the slots (#76):
+- `Reservation` holds a raw pointer, because `commit(self)` takes it by value. It borrows the slots only while writing.
+- `recv` keeps the readable slice in a local whose last use comes before `advance`.
+
+`StackRing::reserve` and `peek` return raw pointers. Their contracts leave the rule to the caller.
+
+**Verified by**: `commit_holds_no_borrow_of_published_slots` and `recv_holds_no_borrow_of_released_slots` in [tests/miri_overlap_test.rs](tests/miri_overlap_test.rs), under Miri with Stacked Borrows. Both failed before #76 was fixed.
 
 ## 7. Drop Safety Invariants
 
@@ -341,6 +352,7 @@ consumer: flag = 1;          fence(SeqCst);  recheck rings;  park
 | INV-RES-01 | [tla/RingSPSC.qnt](tla/RingSPSC.qnt) (`reservationContiguous`, `writtenWithinReservation`, `reservationDisjoint`); `prop_partial_reservation`; #50 tests (`send_*`, `reserve_is_still_all_or_nothing`, `miri_*_send_larger_than_free_space_across_the_wrap`) | `invariants.rs` → `ring.rs`, `stack_channel.rs` (`debug_assert_reservation_progress!` in batch `send`) |
 | INV-RES-02 | Structural (Drop impl) | N/A (structural) |
 | INV-RES-03 | [tests/miri_tests.rs](tests/miri_tests.rs) | `invariants.rs` → `reservation.rs` |
+| INV-RES-04 | [tests/miri_overlap_test.rs](tests/miri_overlap_test.rs) (under Miri) | N/A (a live borrow can't be tested at run time) |
 | INV-DROP-01 | [tests/miri_tests.rs](tests/miri_tests.rs) + manual review | `invariants.rs` → `ring.rs`, `stack_ring.rs` `Drop` impls |
 | INV-DROP-02 | [tests/miri_tests.rs](tests/miri_tests.rs) | N/A (verified by Miri — `assume_init_read` + RAII) |
 | INV-DROP-03 | `DropTracker` unit tests in `ring.rs`, `stack_ring.rs`; [tests/consume_panic_tests.rs](tests/consume_panic_tests.rs) (panicking handler on every consume loop, also under Miri) | N/A (structural: `ConsumedHead` guard) |

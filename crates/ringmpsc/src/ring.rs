@@ -7,7 +7,7 @@ use crate::invariants::{
 use crate::sync::{AtomicBool, AtomicU64, SlotTracker, UnsafeCell};
 use crate::{Backoff, Config, Metrics, Reservation};
 use std::mem::MaybeUninit;
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::sync::atomic::Ordering;
 
 /// Publishes the consumer's `head` when a consume loop ends, normally or by
@@ -609,7 +609,10 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         let space = crate::window::free_space(tail, cached_head, self.capacity());
 
         if space >= n {
-            return Some(self.make_reservation(tail, n));
+            // SAFETY: the caller is the producer, with no reservation
+            // outstanding (this function's contract, INV-SW-01), and
+            // `n <= space` slots are free (INV-SEQ-01, INV-SEQ-04).
+            return Some(unsafe { self.make_reservation(tail, n) });
         }
 
         // Slow path: refresh cache
@@ -627,7 +630,8 @@ impl<T, A: BufferAllocator> Ring<T, A> {
             return None;
         };
 
-        Some(self.make_reservation(tail, take))
+        // SAFETY: as above, with `take <= space`.
+        Some(unsafe { self.make_reservation(tail, take) })
     }
 
     /// Reserve with adaptive backoff. Spins, yields, then gives up.
@@ -663,7 +667,13 @@ impl<T, A: BufferAllocator> Ring<T, A> {
     }
 
     /// Internal: Create a reservation for writing.
-    fn make_reservation(&self, tail: u64, n: usize) -> Reservation<'_, T, A> {
+    ///
+    /// # Safety
+    ///
+    /// Only the ring's producer may call this, with no reservation
+    /// outstanding (INV-SW-01), and `n` slots must be free from `tail` on
+    /// (INV-SEQ-01).
+    unsafe fn make_reservation(&self, tail: u64, n: usize) -> Reservation<'_, T, A> {
         let (idx, contiguous) = crate::window::write_window(tail, n, self.capacity());
         self.slots.touch(idx, contiguous);
 
@@ -678,13 +688,15 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         // 2. These slots are not being read by consumer (they're beyond current tail)
         // 3. Only the producer writes to slots between tail and tail+n
         // 4. The Reservation's commit() will publish via Release store to tail
-        // 5. The slice spans exactly [idx, idx+contiguous), the producer's own
-        //    region, so its retag cannot overlap slots the consumer holds.
-        let slice = unsafe { std::slice::from_raw_parts_mut(self.slot(idx), contiguous) };
-
-        // Create reservation with commit callback
-        let ring_ptr = std::ptr::from_ref::<Self>(self);
-        Reservation::new(slice, ring_ptr)
+        // 5. The caller is the producer with no reservation outstanding
+        //    (`reserve_impl`'s contract, INV-SW-01).
+        //
+        // The pointer is passed on raw: a `&mut` slice held by the reservation
+        // would still be live when a commit publishes the slots (INV-RES-04).
+        unsafe {
+            let slots = NonNull::new_unchecked(self.slot(idx));
+            Reservation::new(slots, contiguous, self)
+        }
     }
 
     /// Internal: Commit n slots after writing. Called by Reservation.
@@ -1295,13 +1307,18 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         T: Copy,
     {
         // SAFETY: forwarded from this function's own precondition.
-        unsafe { self.readable_shared() }.map_or(0, |slice| {
-            let n = slice.len().min(out.len());
-            out[..n].copy_from_slice(&slice[..n]);
-            // SAFETY: as above.
-            unsafe { self.advance_shared(n) };
-            n
-        })
+        let Some(slice) = (unsafe { self.readable_shared() }) else {
+            return 0;
+        };
+        let n = slice.len().min(out.len());
+        out[..n].copy_from_slice(&slice[..n]);
+        // `advance_shared` hands the slots back to the producer, so `slice`
+        // must be dead here (INV-RES-04, #76). It is a local, whose borrow
+        // ends at its last use above. As a function or closure argument it
+        // would stay protected until that function returned.
+        // SAFETY: as above.
+        unsafe { self.advance_shared(n) };
+        n
     }
 
     // ---------------------------------------------------------------------
