@@ -136,7 +136,7 @@ while !done {
 }
 ```
 
-On an M1 this moved 1-slot SPSC from 172 to 325 Melem/s. A 16-slot ring ran 23% slower, and draining at most 32 items at a time ran 5% slower. The default 500 ns cap applies to the spin target. Actual delays can be longer due to clock resolution, spin hints, or scheduling. After 64 consecutive empty drains, the pacer yields on each further empty drain, even with a zero spin target. For `consume_all_up_to(max, ..)`, use `DrainPacer::new(config.capacity().min(max))`. See "Consumer pacing" in the [workspace README](../../README.md) for the figures.
+This moved 1-slot SPSC from 172 to 325 Melem/s on an M1, and from 18 to 444 Melem/s on an M5 Pro. On the M1 it has costs: a 16-slot ring ran 23% slower (2.9× faster on the M5 Pro), and draining at most 32 items at a time ran 5% slower. The default 500 ns cap applies to the spin target. Actual delays can be longer due to clock resolution, spin hints, or scheduling. After 64 consecutive empty drains, the pacer yields on each further empty drain, even with a zero spin target. For `consume_all_up_to(max, ..)`, use `DrainPacer::new(config.capacity().min(max))`. See "Consumer pacing" in the [workspace README](../../README.md) for the figures.
 
 ## Configuration
 
