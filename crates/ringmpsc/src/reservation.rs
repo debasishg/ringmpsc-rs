@@ -97,8 +97,10 @@ pub struct Reservation<'a, T, A: BufferAllocator = HeapAllocator> {
     ///    the Ring outlives any Reservation it creates.
     ///
     /// 3. **No Aliasing Violations**: We only use the pointer to call
-    ///    `commit_internal()`, which accesses atomic fields that are safe to
-    ///    access through a shared reference.
+    ///    `commit_internal()`. Besides atomics, it touches the producer's
+    ///    copy of `tail`, an `UnsafeCell` only the producer accesses
+    ///    (INV-SW-01, INV-SEQ-05); a `Reservation` exists only on the
+    ///    producer's side, so that access races with nothing.
     ///
     /// We use a raw pointer instead of `&'a Ring<T, A>` to avoid borrow checker
     /// complications when the slice already borrows from the Ring's buffer.
@@ -305,7 +307,10 @@ impl<'a, T, A: BufferAllocator> Reservation<'a, T, A> {
         // outlives `self`.
         let ring = unsafe { this.ring.as_ref() };
         // `slice[..n]` is initialized, so publishing it upholds INV-INIT-01.
-        ring.commit_internal(n, count_batch);
+        // SAFETY: only the ring's producer can create a `Reservation`, and
+        // it holds the producer side exclusively until this one is gone
+        // (INV-SW-01), so `commit_internal`'s contract holds.
+        unsafe { ring.commit_internal(n, count_batch) };
     }
 }
 

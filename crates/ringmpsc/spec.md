@@ -97,6 +97,22 @@ These are the `hlag` and `hstale` premises of the Lean theorem `free_space_stale
 - Quint: `cachesLag` (the lag) and `cacheBound` (the bound), both part of `safetyInvariant` in `tla/RingSPSC.qnt`. Verus's `caches_lag` covers the lag only.
 - `debug_assert_cached_head_lags!` and `debug_assert_cached_head_bound!` in the `reserve` fast path of `Ring` and `StackRing`. They are `debug_assert!`s, so a plain `--release` build compiles them out. CI's `test ringmpsc with debug assertions` step runs the ringmpsc tests optimized but with `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true`, so they are checked on every push; Miri runs them too.
 
+### INV-SEQ-05: Shadow Indices
+```
+outside a commit:   shadow_tail = tail
+outside a consume:  shadow_head = head
+```
+Each side keeps a private copy of the index it alone writes: the producer of `tail`, the consumer of `head`. Each copy sits on its owner's line, next to `cached_head` or `cached_tail`. The owner reads its index from the copy and only ever stores the atomic, which the other side and observers (`len`, `is_empty`) still read. A commit writes the copy and then stores the atomic with Release; a consume (`advance`, or the `ConsumedHead` guard at the end of a consume loop, also on unwind) does the same for `head`. Between those two writes only the owner runs, and it doesn't read the copy, so outside them the two are equal.
+
+Why: on aarch64, loading an address right after a Release store (`stlr`) to it is slow (#60 measured 3.0–3.6 ns against 1.28 ns), and the producer did that on every `reserve` and `commit`.
+
+The copies are single-writer cells, like the caches (INV-SW-01, INV-SW-02). Nothing else changes: the atomics are stored with the same orderings, and the other side reads them as before.
+
+**Verified by**:
+- `debug_assert_shadow_matches!` wherever an owner reads its copy (`Ring` and `StackRing`), against a `Relaxed` load of the atomic. The owner is the atomic's only writer, so by coherence that load returns its last store. Compiled out of plain `--release` builds; CI's debug-assertion step and Miri run it.
+- loom (`tests/loom_tests.rs`): the copies are loom cells, so a read of one by the other side, without a happens-before edge, is reported. The existing tests run every producer and consumer path with them.
+- Quint: not modelled. Each Quint step is atomic, so `tl` and `hd` already stand for both the copy and the atomic; a separate variable would equal them in every state by construction.
+
 ## 3. Memory Initialization Invariants
 
 ### INV-INIT-01: Initialized Range
@@ -316,6 +332,7 @@ consumer: flag = 1;          fence(SeqCst);  recheck rings;  park
 | INV-SEQ-02 | [tests/integration_tests.rs](tests/integration_tests.rs) | `invariants.rs` → `ring.rs`, `stack_ring.rs` |
 | INV-SEQ-03 | [tests/integration_tests.rs](tests/integration_tests.rs) | `invariants.rs` → `ring.rs`, `stack_ring.rs` |
 | INV-SEQ-04 | Lean `free_space_stale_conservative` (premises `hlag` and `hstale`, assumed there); Quint `cachesLag` and `cacheBound`; dynamically in debug builds, under Miri, and in CI's optimized `test ringmpsc with debug assertions` step | `invariants.rs` → `ring.rs`, `stack_ring.rs` (`reserve` fast path) |
+| INV-SEQ-05 | `debug_assert_shadow_matches!` (debug builds, Miri, CI's debug-assertion step); loom, whose cells report a copy read by the wrong side | `invariants.rs` → `ring.rs`, `stack_ring.rs` (every read of a copy) |
 | INV-INIT-01 | [tests/miri_tests.rs](tests/miri_tests.rs) (UB detection) | `invariants.rs` → `ring.rs`, `stack_ring.rs` |
 | INV-INIT-02 | [tests/miri_tests.rs](tests/miri_tests.rs) (UB detection) | N/A (reservation API prevents) |
 | INV-INIT-03 | Structural (borrow checker) | N/A (structural) |

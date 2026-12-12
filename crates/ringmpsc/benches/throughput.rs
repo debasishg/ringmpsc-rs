@@ -1,5 +1,6 @@
-//! Threaded `Channel` throughput: SPSC, MPSC, consumer batch sizes,
-//! 64-byte items, and single-item pushes into a small ring.
+//! `Channel` throughput: single-thread `push`, and threaded SPSC, MPSC,
+//! consumer batch sizes, 64-byte items, and single-item pushes into a small
+//! ring.
 //!
 //! Every consumer adds its items into a checksum that is checked against
 //! what the producers sent, and only the transfer is timed, not spawning or
@@ -226,8 +227,36 @@ fn bench_metrics(c: &mut Criterion) {
     group.finish();
 }
 
+/// Single-item `push` on one thread, then a drain of what was pushed: the
+/// producer's own path with no other core touching its lines, so each
+/// push's `reserve` and `commit` are the whole cost (#60, shadow indices).
+fn bench_push(c: &mut Criterion) {
+    const ROUND: u32 = 1024;
+    let mut group = c.benchmark_group("push");
+    group.throughput(Throughput::Elements(u64::from(ROUND)));
+
+    group.bench_function("single_thread", |b| {
+        let channel = Channel::<u32>::new(Config::new(12, 1, false));
+        let producer = channel.register().expect("register producer");
+        let mut consumer = channel.consumer().expect("no other consumer exists");
+        let expected = expected_checksum(u64::from(ROUND), 1);
+        b.iter(|| {
+            for v in 0..ROUND {
+                assert!(producer.push(std::hint::black_box(v)), "ring full or closed");
+            }
+            let mut sum = Checksum::default();
+            let drained = consumer.consume_all(|v| sum.add(*v));
+            assert_eq!(drained, ROUND as usize, "items lost");
+            assert_eq!(sum, expected, "items lost or repeated");
+        });
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
+    bench_push,
     bench_spsc,
     bench_mpsc,
     bench_batch_sizes,

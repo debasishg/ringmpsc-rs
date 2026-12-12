@@ -34,7 +34,7 @@ mutations=(
   "ring.rs|commit_internal|self.tail.store(new_tail, Ordering::Release);|loom_spsc_box_across_the_wrap"
   "ring.rs|commit_internal|self.tail.store(new_tail, Ordering::Release);|loom_partial_reservations"
   "ring.rs|reserve_impl|let head = self.head.load(Ordering::Acquire);|loom_spsc_box_across_the_wrap"
-  "ring.rs|drop|self.head.store(self.pos, Ordering::Release);|loom_spsc_box_across_the_wrap"
+  "ring.rs|drop|self.head.store(pos, Ordering::Release);|loom_spsc_box_across_the_wrap"
   "ring.rs|consume_batch_shared|let tail = self.tail.load(Ordering::Acquire);|loom_partial_reservations"
   "ring.rs|consume_batch_owned_shared|let tail = self.tail.load(Ordering::Acquire);|loom_spsc_box_across_the_wrap"
   "ring.rs|consume_up_to_shared|let tail = self.tail.load(Ordering::Acquire);|loom_consume_all_up_to_across_the_wrap"

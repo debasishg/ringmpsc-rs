@@ -96,6 +96,25 @@ SPSC, 2M `u32` per round, with `enable_metrics` off and on. Medians of three rou
 
 Every run agreed with its median to within 8%. With 32-slot reservations, turning metrics on now costs about 1%, down from 22%. With 1-slot reservations, metrics on is now faster than metrics off. That fits #60's observation that a little extra work per commit slows the consumer enough to take larger batches per drain, but it wasn't profiled here. The other `throughput` and `drain` rows moved by less than 3% between the two, except contention (4P +5.9%; 8P −11%, with overlapping ranges), so the tables above stand.
 
+#### Shadow indices (#60)
+
+Each side keeps a private copy of the index it alone writes (INV-SEQ-05): the producer of `tail`, the consumer of `head`. It reads the copy instead of loading its own atomic right after storing it, which is slow on aarch64. Medians of three rounds, alternating `main` at `4283a1b` and the shadow-indices PR, with the first of each pair swapped every round. `main`'s tree ran the PR's `throughput.rs`, which adds `push/single_thread`.
+
+| Benchmark | `main` | Shadow indices | Change |
+|-----------|--------|----------------|--------|
+| `push`, one thread (push 1024, then drain) | 146 Melem/s | **435 Melem/s** | 2.98× |
+| SPSC, 1-slot reservations (`metrics/batch_1/off`) | 20.7 Melem/s | **163 Melem/s** | 7.9× |
+| SPSC, 32-slot reservations (`metrics/batch_32/off`) | 574 Melem/s | **827 Melem/s** | 1.44× |
+| Contention, 4P small ring | 64 Melem/s | **379 Melem/s** | 5.9× |
+| Contention, 8P small ring | 113 Melem/s | **582 Melem/s** | 5.2× |
+| SPSC (heap, `throughput`) | 7.37 Gelem/s | 9.78 Gelem/s | 1.33× |
+| SPSC heap ring (`stack_vs_heap`) | 6.48 Gelem/s | 8.07 Gelem/s | 1.25× |
+| SPSC stack ring (`stack_vs_heap`) | 9.07 Gelem/s | 10.78 Gelem/s | 1.19× |
+| MPSC heap 2P / 4P / 8P | 10.04 / 9.68 / 7.38 Gelem/s | 10.87 / 11.30 / 7.57 Gelem/s | 1.08 / 1.17 / 1.03× |
+| MPSC stack 2P / 4P / 8P | 16.52 / 12.27 / 7.47 Gelem/s | 19.12 / 12.40 / 7.23 Gelem/s | 1.16 / 1.01 / 0.97× |
+
+Ranges: `main` SPSC (`throughput`) 7.28–8.89, heap ring 6.36–7.29, MPSC heap 2P 8.96–10.15, 4P 9.54–10.73, contention 4P 56.1–66.2, 8P 96.5–114 Melem/s; shadow indices SPSC (`throughput`) 7.96–9.99, heap ring 7.13–8.31. The large-batch SPSC rows overlap between the two, so read their gains as "no worse". Every row with one-item operations gained 3–8×, and its shadow-indices runs stayed within 6% of their median: the cost was per operation, and it is gone. The stack 8P row is within its range (6.90–7.50). The tables above predate this change.
+
 #### Stack vs Heap (`--features stack-ring --bench stack_vs_heap`)
 
 | Benchmark | Heap | Stack | Stack ÷ Heap | Old method (heap / stack) |
@@ -199,6 +218,31 @@ The same benchmark as on the M1: SPSC, 2M `u32` per round, with `enable_metrics`
 Ranges: `main` 32 off 499–555, 32 on 301–347, 1 off 15.7–18.0; #71 32 off 503–539, 32 on 784–852, 1 off 16.0–19.6, 1 on 17.4–30.1 Melem/s. On `main`, turning metrics on costs 33% with 32-slot reservations (22% on the M1). With #71, metrics on is faster than metrics off in both rows: by 64% with 32-slot reservations, where every run with metrics on beat every run with it off, and by about half with 1-slot reservations, where the ranges overlap. On the M1 the 32-slot rows came out level. This is the effect the M1 section describes, larger here, and it wasn't profiled here either.
 
 The other `throughput` and `drain` rows moved by less than 6% between the two, except Batch 16384 (+6.3%, 14.44 → 15.34 Gelem/s, ranges not overlapping) and contention 8P (−8.6%, ranges 572–984 and 569–797 Melem/s). Both contention rows fell to about half in the third round on both sides (4P 129 and 139 Melem/s), so they are noisy here too. The `main` medians are within 3% of the tables above, except MPSC 2P (−4%) and contention (4P −7%, 8P −10%), so the tables stand.
+
+#### Shadow indices (#60)
+
+The same change and method as under the M1 heading: medians of three rounds, alternating `main` at `4283a1b` and the shadow-indices PR at `bc24807`, with the first of each pair swapped every round. `main`'s tree ran the PR's `throughput.rs`, which adds `push/single_thread`.
+
+| Benchmark | `main` | Shadow indices | Change |
+|-----------|--------|----------------|--------|
+| `push`, one thread (push 1024, then drain) | 158 Melem/s | **1.09 Gelem/s** | 6.89× |
+| SPSC, 1-slot reservations (`metrics/batch_1/off`) | 17.0 Melem/s | 16.1 Melem/s | 0.95× |
+| SPSC, 32-slot reservations (`metrics/batch_32/off`) | 516 Melem/s | 514 Melem/s | 1.00× |
+| Contention, 4P small ring | 361 Melem/s | 347 Melem/s | 0.96× |
+| Contention, 8P small ring | 795 Melem/s | 714 Melem/s | 0.90× |
+| SPSC (heap, `throughput`) | 13.46 Gelem/s | 13.96 Gelem/s | 1.04× |
+| SPSC heap ring (`stack_vs_heap`) | 8.53 Gelem/s | 8.83 Gelem/s | 1.03× |
+| SPSC stack ring (`stack_vs_heap`) | 9.64 Gelem/s | 10.03 Gelem/s | 1.04× |
+| MPSC heap 2P / 4P / 8P | 11.22 / 21.35 / 19.40 Gelem/s | 11.48 / 21.66 / 19.17 Gelem/s | 1.02 / 1.01 / 0.99× |
+| MPSC stack 2P / 4P / 8P | 10.89 / 19.74 / 19.61 Gelem/s | 11.13 / 20.09 / 19.13 Gelem/s | 1.02 / 1.02 / 0.98× |
+
+Ranges: `main` MPSC stack 4P 16.69–19.99, 8P 15.78–19.88 Gelem/s (one low round each); contention `main` 4P 353.5–362.2, 8P 744.6–814.2, shadow indices 4P 324.5–351.2, 8P 653.9–762.9 Melem/s. Every other row agreed with its median to within 10%.
+
+Only the one-thread `push` row gained here: 6.89× (2.98× on the M1), every run within 1% of its median. Unlike on the M1, the rows where two cores pass one item at a time did not gain. 1-slot SPSC came out level (ranges overlap), and both contention rows fell. Three more alternating rounds of the contention rows alone agreed: `main` 4P 358–364, 8P 794–824; shadow indices 4P 344–357, 8P 695–802 Melem/s. Over all six rounds the 4P ranges don't overlap, so the 4% drop there looks real. The 8P drop (about 10%) is larger but noisier. The large-batch SPSC and MPSC rows moved by 4% or less either way. The tables above predate this change.
+
+**Why contention fell here.** These rows don't measure backoff: at 4P, under 10 of 400k pushes per round find the ring full. What limits them is the consumer, which polls every ring without pausing and takes the producers' `tail` and buffer lines each time. Make it poll less often and both trees get faster, by up to 3×. With the polling period fixed, this PR is 7% slower than `main` at 300 ns, level at 500 ns and 3–11% faster at 1–3 µs. So the PR doesn't make the work slower; it changes the timing of the consumer's polls. One cause is a load the producer still does on every commit in release builds: `commit_internal` loads `head` (#60 item 6), only a `debug_assert` uses the value, and the compiler keeps the load anyway (`ldr xzr` in the disassembly). Removing that load on top of this PR made contention level with `main` (4P 357 against 361, 8P 846 against 846 Melem/s) and 1-slot SPSC 4.4× faster (78.6 Melem/s). But MPSC 2P fell 10–12%: heap 11.49 → 10.11 and stack 11.08 → 10.02 Gelem/s, four alternating rounds each, ranges not overlapping. Removing the same load from `main` drops contention 4P to 66 Melem/s, the collapse #60 saw. So the load stays for now and goes with the polling helper, together with item 7. The full-ring count, the polling figures and the 66 come from a separate probe benchmark with its own counters; the figures with the load removed from this PR are criterion medians. How the load paces the consumer is inferred, not measured.
+
+**Why the M1 differs.** With one thread, `main`'s push costs about the same on both machines (6.85 ns per item on the M1, 6.31 here). Under contention, `main` on the M1 ran 5–7× slower than here (4P 64 against 361, 8P 113 against 795 Melem/s), and this PR brought the M1 up to about this machine's level. So on the M1 the owner's reload was the bottleneck under contention, and on this machine it wasn't. A likely reason, not measured: the M1 can't answer the reload until its Release store has completed, and under contention each such store first has to win the line back from the consumer's core. The M1 also has only 4 performance cores, so the 4P and 8P runs put threads on efficiency cores, and the 8P run has more threads than cores.
 
 #### Stack vs Heap (`--features stack-ring --bench stack_vs_heap`)
 

@@ -2,7 +2,7 @@ use crate::allocator::{BufferAllocator, HeapAllocator};
 use crate::invariants::{
     assert_head_not_past_tail, debug_assert_bounded_count, debug_assert_drained,
     debug_assert_initialized_read, debug_assert_monotonic, debug_assert_no_wrap,
-    debug_assert_slot_in_bounds,
+    debug_assert_shadow_matches, debug_assert_slot_in_bounds,
 };
 use crate::sync::{AtomicBool, AtomicU64, SlotTracker, UnsafeCell};
 use crate::{Backoff, Config, Metrics, Reservation};
@@ -28,19 +28,36 @@ use std::sync::atomic::Ordering;
 /// With `metrics` set, the same drop also counts the items moved out as
 /// received (one batch if any moved), so the counters match `head` on
 /// unwind too.
+///
+/// The drop writes the consumer's private copy of `head` first, then the
+/// atomic, so the two agree again once it returns (INV-SEQ-05).
 pub(crate) struct ConsumedHead<'a> {
     head: &'a AtomicU64,
+    shadow: &'a UnsafeCell<u64>,
     start: u64,
     pos: u64,
     metrics: Option<&'a Metrics>,
 }
 
 impl<'a> ConsumedHead<'a> {
-    /// Starts at `pos`, the `head` this consume read.
+    /// Starts at `pos`, the `head` this consume read. `shadow` is the
+    /// consumer's private copy of `head` (INV-SEQ-05).
+    ///
+    /// # Safety
+    ///
+    /// Only the ring's consumer may create one, and no other consumer call
+    /// on the ring may run until it is dropped (INV-SW-02): its drop writes
+    /// `shadow` without synchronization.
     #[inline]
-    pub(crate) fn new(head: &'a AtomicU64, pos: u64, metrics: Option<&'a Metrics>) -> Self {
+    pub(crate) unsafe fn new(
+        head: &'a AtomicU64,
+        shadow: &'a UnsafeCell<u64>,
+        pos: u64,
+        metrics: Option<&'a Metrics>,
+    ) -> Self {
         Self {
             head,
+            shadow,
             start: pos,
             pos,
             metrics,
@@ -63,7 +80,12 @@ impl<'a> ConsumedHead<'a> {
 impl Drop for ConsumedHead<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.head.store(self.pos, Ordering::Release);
+        let pos = self.pos;
+        // Safety: only the consumer writes the shadow head, and `new`'s
+        // contract keeps every other consumer call out until this drop
+        // (INV-SW-02, INV-SEQ-05).
+        self.shadow.with_mut(|p| unsafe { *p = pos });
+        self.head.store(pos, Ordering::Release);
         if let Some(metrics) = self.metrics {
             let moved = self.pos.wrapping_sub(self.start);
             if moved > 0 {
@@ -137,25 +159,30 @@ pub(crate) fn occupancy_snapshot(head: &AtomicU64, tail: &AtomicU64) -> usize {
 // ## Memory Ordering Protocol
 //
 // **Producer (write path):**
-// 1. Load `tail` with Relaxed (only producer writes tail)
+// 1. Read its own copy of `tail` (UnsafeCell, single-writer; INV-SEQ-05).
+//    The producer never loads the atomic `tail`, which it alone stores.
 // 2. Load `cached_head` with no ordering (UnsafeCell, single-writer)
 // 3. If cache insufficient: Load `head` with Acquire (synchronizes with consumer)
 // 4. Write data to buffer slots (no ordering needed - protected by protocol)
-// 5. Store `tail` with Release (publishes writes to consumer)
+// 5. Write the copy of `tail`, then store `tail` with Release (publishes
+//    writes to consumer)
 //
 // **Consumer (read path):**
-// 1. Load `head` with Relaxed (only consumer writes head)
+// 1. Read its own copy of `head` (UnsafeCell, single-writer; INV-SEQ-05)
 // 2. Load `cached_tail` with no ordering (UnsafeCell, single-writer)
 // 3. If cache insufficient: Load `tail` with Acquire (synchronizes with producer)
 // 4. Read data from buffer slots (no ordering needed - protected by protocol)
-// 5. Store `head` with Release (publishes consumption to producer)
+// 5. Write the copy of `head`, then store `head` with Release (publishes
+//    consumption to producer)
 //
 // ## Single-Writer Invariants
 //
 // The following fields are accessed via UnsafeCell without atomics because
 // they have exactly one writer:
-// - `cached_head`: Only written by producer, read by producer
-// - `cached_tail`: Only written by consumer, read by consumer
+// - `cached_head` and the copy of `tail` (`ProducerLocal`): only the
+//   producer reads or writes them
+// - `cached_tail` and the copy of `head` (`ConsumerLocal`): only the
+//   consumer reads or writes them
 // - `buffer[idx]`: Written by producer (between tail reservation and commit),
 //                  read by consumer (between head load and advance)
 //
@@ -167,6 +194,42 @@ pub(crate) fn occupancy_snapshot(head: &AtomicU64, tail: &AtomicU64) -> usize {
 // `Consumer` at a time.
 //
 // =============================================================================
+
+/// What only the producer reads or writes, on one line (INV-SW-01).
+pub(crate) struct ProducerLocal {
+    /// The producer's view of `head`; lags it (INV-SEQ-04).
+    pub(crate) cached_head: UnsafeCell<u64>,
+    /// The producer's copy of `tail`, which it reads instead of the atomic
+    /// (INV-SEQ-05).
+    pub(crate) tail: UnsafeCell<u64>,
+}
+
+impl ProducerLocal {
+    pub(crate) fn new() -> Self {
+        Self {
+            cached_head: UnsafeCell::new(0),
+            tail: UnsafeCell::new(0),
+        }
+    }
+}
+
+/// What only the consumer reads or writes, on one line (INV-SW-02).
+pub(crate) struct ConsumerLocal {
+    /// The consumer's view of `tail`; may trail `head` (see `readable`).
+    pub(crate) cached_tail: UnsafeCell<u64>,
+    /// The consumer's copy of `head`, which it reads instead of the atomic
+    /// (INV-SEQ-05).
+    pub(crate) head: UnsafeCell<u64>,
+}
+
+impl ConsumerLocal {
+    pub(crate) fn new() -> Self {
+        Self {
+            cached_tail: UnsafeCell::new(0),
+            head: UnsafeCell::new(0),
+        }
+    }
+}
 
 /// SPSC ring buffer - the core building block.
 ///
@@ -184,14 +247,16 @@ pub struct Ring<T, A: BufferAllocator = HeapAllocator> {
     // === PRODUCER HOT === (128-byte aligned)
     /// Tail index (written by producer, read by consumer)
     tail: CacheAligned<AtomicU64>,
-    /// Producer's cached view of head (avoids cross-core reads)
-    cached_head: CacheAligned<UnsafeCell<u64>>,
+    /// The producer's own line: its cached view of head and its copy of
+    /// tail (INV-SEQ-05)
+    producer_local: CacheAligned<ProducerLocal>,
 
     // === CONSUMER HOT === (128-byte aligned)
     /// Head index (written by consumer, read by producer)
     head: CacheAligned<AtomicU64>,
-    /// Consumer's cached view of tail (avoids cross-core reads)
-    cached_tail: CacheAligned<UnsafeCell<u64>>,
+    /// The consumer's own line: its cached view of tail and its copy of
+    /// head (INV-SEQ-05)
+    consumer_local: CacheAligned<ConsumerLocal>,
 
     // === COLD STATE === (rarely accessed)
     /// Whether this ring is active
@@ -285,9 +350,9 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         Self {
             base,
             tail: CacheAligned::new(AtomicU64::new(0)),
-            cached_head: CacheAligned::new(UnsafeCell::new(0)),
+            producer_local: CacheAligned::new(ProducerLocal::new()),
             head: CacheAligned::new(AtomicU64::new(0)),
-            cached_tail: CacheAligned::new(UnsafeCell::new(0)),
+            consumer_local: CacheAligned::new(ConsumerLocal::new()),
             active: CacheAligned::new(AtomicBool::new(false)),
             closed: CacheAligned::new(AtomicBool::new(false)),
             metrics: Metrics::new(),
@@ -330,6 +395,36 @@ impl<T, A: BufferAllocator> Ring<T, A> {
     #[inline]
     fn mask(&self) -> usize {
         self.config.mask()
+    }
+
+    /// The producer's copy of `tail` (INV-SEQ-05).
+    ///
+    /// # Safety
+    ///
+    /// Only the producer may call this, with no other producer call on the
+    /// ring running (INV-SW-01).
+    #[inline]
+    unsafe fn producer_tail(&self) -> u64 {
+        // Safety: only the producer reads or writes its copy, and the
+        // caller is the producer (INV-SW-01, INV-SEQ-05).
+        let tail = self.producer_local.tail.with(|p| unsafe { *p });
+        debug_assert_shadow_matches!("tail", tail, self.tail.load(Ordering::Relaxed));
+        tail
+    }
+
+    /// The consumer's copy of `head` (INV-SEQ-05).
+    ///
+    /// # Safety
+    ///
+    /// Only the consumer may call this, with no other consumer call on the
+    /// ring running (INV-SW-02).
+    #[inline]
+    unsafe fn consumer_head(&self) -> u64 {
+        // Safety: only the consumer reads or writes its copy, and the
+        // caller is the consumer (INV-SW-02, INV-SEQ-05).
+        let head = self.consumer_local.head.with(|p| unsafe { *p });
+        debug_assert_shadow_matches!("head", head, self.head.load(Ordering::Relaxed));
+        head
     }
 
     /// Returns the current number of items in the ring.
@@ -498,12 +593,15 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         // A partial reservation never needs more than the whole buffer.
         let n = if n > self.capacity() { self.capacity() } else { n };
 
-        let tail = self.tail.load(Ordering::Relaxed);
+        // SAFETY: the caller is the producer (this function's
+        // contract, INV-SW-01): it alone reads and writes its copy of
+        // tail (INV-SEQ-05).
+        let tail = unsafe { self.producer_tail() };
 
         // Fast path: check cached head
         // SAFETY: cached_head is only written by the producer (this code path)
         // (INV-SW-01). No other thread writes to it, so this unsynchronized read is safe.
-        let cached_head = self.cached_head.with(|p| unsafe { *p });
+        let cached_head = self.producer_local.cached_head.with(|p| unsafe { *p });
         // INV-SEQ-04: the premise that makes a stale cached_head safe to use
         // [lean: free_space_stale_conservative].
         crate::invariants::debug_assert_cached_head_bound!(tail, cached_head, self.capacity());
@@ -518,7 +616,7 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         let head = self.head.load(Ordering::Acquire);
         // SAFETY: cached_head is only written by the producer (this code path)
         // (INV-SW-01). The Acquire load above synchronizes with the consumer's Release store.
-        self.cached_head.with_mut(|p| unsafe { *p = head });
+        self.producer_local.cached_head.with_mut(|p| unsafe { *p = head });
 
         let space = crate::window::free_space(tail, head, self.capacity());
         let take = if space >= n {
@@ -594,8 +692,17 @@ impl<T, A: BufferAllocator> Ring<T, A> {
     /// # Quint action: `producerCommit` (`tla/RingSPSC.qnt`)
     /// Pre:  a reservation is open, `n` slots of it written
     /// Post: `tail' = tail + n`, data published via Release store
-    pub(crate) fn commit_internal(&self, n: usize, count_batch: bool) {
-        let tail = self.tail.load(Ordering::Relaxed);
+    ///
+    /// # Safety
+    ///
+    /// Only the ring's producer may call this, with no other producer call
+    /// on the ring running (INV-SW-01): it reads and writes the producer's
+    /// copy of `tail` without synchronization (INV-SEQ-05). A `Reservation`
+    /// discharges this, since only the producer can hold one.
+    pub(crate) unsafe fn commit_internal(&self, n: usize, count_batch: bool) {
+        // SAFETY: the caller is the producer (this function's contract,
+        // INV-SW-01): it alone reads and writes its copy of tail (INV-SEQ-05).
+        let tail = unsafe { self.producer_tail() };
         let new_tail = tail.wrapping_add(n as u64);
         let head = self.head.load(Ordering::Relaxed);
 
@@ -608,6 +715,10 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         // INV-SEQ-03: No wrap-around (detects bugs, not real overflow)
         debug_assert_no_wrap!("tail", tail, new_tail);
 
+        // INV-SEQ-05: the copy first, then the atomic the consumer reads.
+        // SAFETY: only the producer writes its copy of tail, and the caller
+        // is the producer (INV-SW-01).
+        self.producer_local.tail.with_mut(|p| unsafe { *p = new_tail });
         self.tail.store(new_tail, Ordering::Release);
 
         if self.config.enable_metrics {
@@ -647,12 +758,15 @@ impl<T, A: BufferAllocator> Ring<T, A> {
     /// Callers holding a unique handle - `&mut Ring`, or `&mut Consumer`,
     /// which is the only route to consume a channel's rings - discharge this.
     unsafe fn readable_shared(&self) -> Option<&[T]> {
-        let head = self.head.load(Ordering::Relaxed);
+        // SAFETY: the caller is the consumer (this function's
+        // contract, INV-SW-02): it alone reads and writes its copy of
+        // head (INV-SEQ-05).
+        let head = unsafe { self.consumer_head() };
 
         // Fast path: check cached tail
         // SAFETY: cached_tail is only written by the consumer (this code path)
         // (INV-SW-02). No other thread writes to it, so this unsynchronized read is safe.
-        let mut cached_tail = self.cached_tail.with(|p| unsafe { *p });
+        let mut cached_tail = self.consumer_local.cached_tail.with(|p| unsafe { *p });
 
         // `cached_tail` can trail `head`: `consume_batch*`, `consume_up_to*`
         // and `advance` all move `head` without refreshing it. So compare,
@@ -663,7 +777,7 @@ impl<T, A: BufferAllocator> Ring<T, A> {
             cached_tail = self.tail.load(Ordering::Acquire);
             // SAFETY: cached_tail is only written by the consumer (this code path)
             // (INV-SW-02). The Acquire load above synchronizes with the producer's Release store.
-            self.cached_tail.with_mut(|p| unsafe { *p = cached_tail });
+            self.consumer_local.cached_tail.with_mut(|p| unsafe { *p = cached_tail });
         }
         // `read_window` returns None when `cached_tail <= head`. Otherwise
         // head < cached_tail <= tail, and the window lies in [head, cached_tail).
@@ -717,7 +831,10 @@ impl<T, A: BufferAllocator> Ring<T, A> {
     /// which is the only route to consume a channel's rings - discharge this.
     #[inline]
     unsafe fn advance_shared(&self, n: usize) {
-        let head = self.head.load(Ordering::Relaxed);
+        // SAFETY: the caller is the consumer (this function's
+        // contract, INV-SW-02): it alone reads and writes its copy of
+        // head (INV-SEQ-05).
+        let head = unsafe { self.consumer_head() };
         let tail = self.tail.load(Ordering::Relaxed);
 
         // INV-SEQ-01: Bounded Count - can't consume more than available.
@@ -730,6 +847,10 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         // INV-SEQ-02: Monotonic Progress - head only increases
         debug_assert_monotonic!("head", head, new_head);
 
+        // INV-SEQ-05: the copy first, then the atomic the producer reads.
+        // SAFETY: only the consumer writes its copy of head, and the caller
+        // is the consumer (INV-SW-02).
+        self.consumer_local.head.with_mut(|p| unsafe { *p = new_head });
         self.head.store(new_head, Ordering::Release);
 
         if self.config.enable_metrics {
@@ -805,7 +926,10 @@ impl<T, A: BufferAllocator> Ring<T, A> {
     where
         F: FnMut(&T),
     {
-        let head = self.head.load(Ordering::Relaxed);
+        // SAFETY: the caller is the consumer (this function's
+        // contract, INV-SW-02): it alone reads and writes its copy of
+        // head (INV-SEQ-05).
+        let head = unsafe { self.consumer_head() };
         let tail = self.tail.load(Ordering::Acquire);
 
         let avail = crate::window::occupancy(tail, head);
@@ -847,11 +971,17 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         F: FnMut(T),
     {
         let cap = self.capacity();
-        let mut consumed = ConsumedHead::new(
-            &self.head,
-            head,
-            self.config.enable_metrics.then_some(&self.metrics),
-        );
+        // SAFETY: the caller is the consumer, and no other consumer call on
+        // this ring runs until `consumed` drops (this function's contract,
+        // INV-SW-02).
+        let mut consumed = unsafe {
+            ConsumedHead::new(
+                &self.head,
+                &self.consumer_local.head,
+                head,
+                self.config.enable_metrics.then_some(&self.metrics),
+            )
+        };
 
         // At most two iterations: `read_window` returns the run from
         // `consumed.pos()` to `end` or to the end of the buffer, whichever
@@ -934,7 +1064,10 @@ impl<T, A: BufferAllocator> Ring<T, A> {
     where
         F: FnMut(T),
     {
-        let head = self.head.load(Ordering::Relaxed);
+        // SAFETY: the caller is the consumer (this function's
+        // contract, INV-SW-02): it alone reads and writes its copy of
+        // head (INV-SEQ-05).
+        let head = unsafe { self.consumer_head() };
         let tail = self.tail.load(Ordering::Acquire);
 
         let avail = crate::window::occupancy(tail, head);
@@ -978,7 +1111,10 @@ impl<T, A: BufferAllocator> Ring<T, A> {
             return 0;
         }
 
-        let head = self.head.load(Ordering::Relaxed);
+        // SAFETY: the caller is the consumer (this function's
+        // contract, INV-SW-02): it alone reads and writes its copy of
+        // head (INV-SEQ-05).
+        let head = unsafe { self.consumer_head() };
         let tail = self.tail.load(Ordering::Acquire);
 
         let avail = crate::window::occupancy(tail, head);
@@ -1027,7 +1163,10 @@ impl<T, A: BufferAllocator> Ring<T, A> {
             return 0;
         }
 
-        let head = self.head.load(Ordering::Relaxed);
+        // SAFETY: the caller is the consumer (this function's
+        // contract, INV-SW-02): it alone reads and writes its copy of
+        // head (INV-SEQ-05).
+        let head = unsafe { self.consumer_head() };
         let tail = self.tail.load(Ordering::Acquire);
 
         let avail = crate::window::occupancy(tail, head);
