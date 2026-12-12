@@ -79,8 +79,14 @@ pub struct CommitError {
 /// let _ = reservation.as_mut_slice(); // ERROR: no method `as_mut_slice`
 /// ```
 pub struct Reservation<'a, T, A: BufferAllocator = HeapAllocator> {
-    /// Mutable slice into the ring buffer for writing data.
-    slice: &'a mut [MaybeUninit<T>],
+    /// First of the `len` reserved slots.
+    ///
+    /// A raw pointer, not a `&'a mut` slice (INV-RES-04, #76). A commit takes
+    /// `self` by value and hands the slots to the consumer before it returns,
+    /// while a `&mut` inside an argument stays exclusive until the function
+    /// returns. The consumer's read of a published slot would then be
+    /// undefined behavior. `slots_mut` borrows the slots only while writing.
+    slots: NonNull<MaybeUninit<T>>,
 
     /// Raw pointer to the parent Ring for commit operations.
     ///
@@ -88,9 +94,9 @@ pub struct Reservation<'a, T, A: BufferAllocator = HeapAllocator> {
     ///
     /// This raw pointer is safe to dereference for the lifetime `'a` because:
     ///
-    /// 1. **Lifetime Coupling**: The `slice` field borrows from the Ring's buffer
-    ///    with lifetime `'a`. Since `slice` keeps the Ring borrowed, the Ring
-    ///    cannot be dropped or moved while this Reservation exists.
+    /// 1. **Lifetime Coupling**: `_borrow` carries the `'a` borrow of the Ring
+    ///    that `reserve` took, so the Ring cannot be dropped or moved while
+    ///    this Reservation exists.
     ///
     /// 2. **Single Producer**: Each Ring has exactly one Producer (SPSC design).
     ///    The Producer creates Reservations and holds an `Arc<Ring<T, A>>`, ensuring
@@ -102,61 +108,66 @@ pub struct Reservation<'a, T, A: BufferAllocator = HeapAllocator> {
     ///    (INV-SW-01, INV-SEQ-05); a `Reservation` exists only on the
     ///    producer's side, so that access races with nothing.
     ///
-    /// We use a raw pointer instead of `&'a Ring<T, A>` to avoid borrow checker
-    /// complications when the slice already borrows from the Ring's buffer.
-    ///
     /// `NonNull` rather than `*const`: the pointer is always derived from a
     /// reference in `make_reservation`, so non-null is an invariant the type
     /// should state rather than leave to a comment. Making it structural
     /// deleted the `debug_assert_valid_ring_ptr!` null check that used to run
     /// on every commit in debug builds.
     ///
-    /// Note this buys no size win: `Option<Reservation<..>>` was already
-    /// niche-optimized on the `slice` reference, and stays 32 bytes either way
-    /// (see `size_tests` below).
+    /// Being non-null, it also gives `Option<Reservation<..>>` its niche, as
+    /// `slots` does (see `size_tests` below).
     ring: NonNull<Ring<T, A>>,
 
-    /// Number of slots reserved (cached from `slice.len()`).
+    /// Number of slots reserved.
     len: usize,
 
-    /// Number of slots written, from the front: `slice[..filled]` are
+    /// Number of slots written, from the front: slots `..filled` are
     /// initialized. Only this prefix can be committed.
     filled: usize,
 
     /// Records the logical `&'a mut` borrow of the ring.
     ///
-    /// Redundant-looking next to `slice`, which already carries `'a`, but it
-    /// does two things `slice` does not:
-    ///
-    /// 1. **Survives refactors.** If `slice` were ever replaced by a raw
-    ///    pointer plus a length, `'a` would become unused and this struct
-    ///    would stop compiling. This keeps the lifetime load-bearing
-    ///    regardless of how the payload is stored.
-    /// 2. **Fixes variance in `A`.** `slice` forces invariance in `T`, but
-    ///    nothing else here constrains `A` - `NonNull<Ring<T, A>>` is
-    ///    covariant in it. A reservation belongs to one specific ring with one
-    ///    specific allocator, and this says so.
+    /// The other fields are raw pointers, so this is what ties the
+    /// reservation to `'a`. It also makes the type invariant in `T` and `A`,
+    /// where `NonNull` alone would be covariant: a reservation belongs to one
+    /// specific ring. It is not a reference, so it claims no exclusive access
+    /// while a commit runs (INV-RES-04).
     _borrow: PhantomData<&'a mut Ring<T, A>>,
 }
 
 impl<'a, T, A: BufferAllocator> Reservation<'a, T, A> {
-    /// Creates a new reservation.
+    /// Creates a reservation of the `len` slots starting at `slots`.
     ///
-    /// # Panics
+    /// # Safety
     ///
-    /// Panics if `ring_ptr` is null. Callers derive it from `&self`, so this
-    /// is unreachable in practice; the check exists so the `NonNull` invariant
-    /// is established in one place rather than assumed at each call site.
-    pub(crate) fn new(slice: &'a mut [MaybeUninit<T>], ring_ptr: *const Ring<T, A>) -> Self {
-        let len = slice.len();
-        let ring = NonNull::new(ring_ptr.cast_mut()).expect("ring pointer is never null");
+    /// For all of `'a`, until a commit publishes them, the `len` slots must be
+    /// in `ring`'s buffer and accessed by nothing but this reservation
+    /// (INV-MEM-02, INV-SEQ-01). The caller must be the ring's producer, with
+    /// no other reservation outstanding (INV-SW-01).
+    pub(crate) unsafe fn new(
+        slots: NonNull<MaybeUninit<T>>,
+        len: usize,
+        ring: &'a Ring<T, A>,
+    ) -> Self {
         Self {
-            slice,
-            ring,
+            slots,
+            ring: NonNull::from(ring),
             len,
             filled: 0,
             _borrow: PhantomData,
         }
+    }
+
+    /// The reserved slots, borrowed only for as long as the caller writes to
+    /// them. No commit may publish while the borrow is in use (INV-RES-04);
+    /// borrowing `self` mutably enforces that, since a commit consumes it.
+    #[inline]
+    fn slots_mut(&mut self) -> &mut [MaybeUninit<T>] {
+        // SAFETY: `new`'s contract: `slots..slots + len` lies in the ring's
+        // buffer, and only this reservation accesses it until a commit
+        // publishes it (INV-MEM-02, INV-SEQ-01). A commit consumes `self`, so
+        // it hasn't happened. `MaybeUninit` slots need no initialization.
+        unsafe { std::slice::from_raw_parts_mut(self.slots.as_ptr(), self.len) }
     }
 
     /// Returns the number of reserved slots.
@@ -195,7 +206,8 @@ impl<'a, T, A: BufferAllocator> Reservation<'a, T, A> {
         if self.filled == self.len {
             return Err(value);
         }
-        self.slice[self.filled].write(value);
+        let next = self.filled;
+        self.slots_mut()[next].write(value);
         self.filled += 1;
         Ok(())
     }
@@ -207,7 +219,8 @@ impl<'a, T, A: BufferAllocator> Reservation<'a, T, A> {
     pub fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) -> usize {
         let start = self.filled;
         for value in iter.into_iter().take(self.len - self.filled) {
-            self.slice[self.filled].write(value);
+            let next = self.filled;
+            self.slots_mut()[next].write(value);
             self.filled += 1;
         }
         self.filled - start
@@ -220,7 +233,8 @@ impl<'a, T, A: BufferAllocator> Reservation<'a, T, A> {
         T: Copy,
     {
         let n = items.len().min(self.len - self.filled);
-        for (slot, item) in self.slice[self.filled..self.filled + n].iter_mut().zip(items) {
+        let start = self.filled;
+        for (slot, item) in self.slots_mut()[start..start + n].iter_mut().zip(items) {
             slot.write(*item);
         }
         self.filled += n;
@@ -284,15 +298,15 @@ impl<'a, T, A: BufferAllocator> Reservation<'a, T, A> {
         to_commit
     }
 
-    /// Publishes `slice[..n]`, which must be written (`n <= filled`), and
+    /// Publishes slots `..n`, which must be written (`n <= filled`), and
     /// drops the written items past it. `count_batch`: count this commit as
     /// a batch in the metrics.
     fn commit_prefix(self, n: usize, count_batch: bool) {
         debug_assert!(n <= self.filled);
-        let this = self;
+        let mut this = self;
         let filled = this.filled;
-        for slot in &mut this.slice[n..filled] {
-            // SAFETY: `slice[..filled]` is initialized (every write goes
+        for slot in &mut this.slots_mut()[n..filled] {
+            // SAFETY: slots `..filled` are initialized (every write goes
             // through `push`/`extend`/`extend_from_slice`, which bump
             // `filled` after writing), and these slots are not published,
             // so this is the only owner of the items in them.
@@ -306,7 +320,8 @@ impl<'a, T, A: BufferAllocator> Reservation<'a, T, A> {
         // SAFETY: `ring` is non-null by construction and valid for `'a`, which
         // outlives `self`.
         let ring = unsafe { this.ring.as_ref() };
-        // `slice[..n]` is initialized, so publishing it upholds INV-INIT-01.
+        // Slots `..n` are initialized, so publishing them upholds INV-INIT-01.
+        // Nothing borrows them any more (INV-RES-04).
         // SAFETY: only the ring's producer can create a `Reservation`, and
         // it holds the producer side exclusively until this one is gone
         // (INV-SW-01), so `commit_internal`'s contract holds.
@@ -321,9 +336,8 @@ mod size_tests {
     /// `reserve` returns `Option<Reservation<..>>` on the hot path, so the
     /// option must not cost a discriminant word.
     ///
-    /// This is a regression guard, not a claim about `NonNull`: the niche comes
-    /// from the `slice` reference and was already present before `ring` became
-    /// `NonNull`. It would only break if the payload stopped being a reference.
+    /// The niche comes from the `NonNull` fields. It would break if both became
+    /// plain raw pointers.
     #[test]
     fn option_reservation_is_niche_optimized() {
         type R<'a> = Reservation<'a, u64, HeapAllocator>;

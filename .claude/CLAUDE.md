@@ -36,6 +36,7 @@ cargo test -p ringmpsc-rs --features loom,stack-ring --test loom_tests --release
 crates/ringmpsc/scripts/loom-mutation-check.sh   # each tail/head and closed-flag Release/Acquire (29) is caught by a loom test
 cargo +nightly miri test -p ringmpsc-rs --features stack-ring --test miri_tests
 cargo +nightly miri test -p ringmpsc-rs --features stack-ring --test consume_panic_tests
+MIRIFLAGS="-Zmiri-preemption-rate=0.1" cargo +nightly miri test -p ringmpsc-rs --test miri_overlap_test
 MIRIFLAGS="-Zmiri-preemption-rate=0.1" cargo +nightly miri test -p ringmpsc-rs --features stack-ring --test miri_stack_overlap_test
 
 # Model-based testing (Quint spec → ITF traces → Rust assertions)
