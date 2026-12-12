@@ -11,7 +11,9 @@
 //! checks what it does implement: a reserve grants the model's length (or
 //! nothing when the model's does), writes fit the reservation, a commit
 //! publishes what was written, and every consumed item is the next one
-//! pushed (FIFO on values, popped one at a time). The production driver
+//! pushed (FIFO on values, popped one at a time). `hd` and `tl` are read from
+//! the ring's halves, and its caches are checked against INV-SEQ-04 (they
+//! may reload at other moments than the model's). The production driver
 //! checks the exact windows, partial reservations and `close`.
 //!
 //! Needs the Quint CLI (>= 0.31) on `PATH`:
@@ -65,9 +67,11 @@ struct RingSPSCState {
 
 impl State<VerifiedDriver> for RingSPSCState {
     fn from_driver(d: &VerifiedDriver) -> quint_connect::Result<Self> {
+        d.check_caches();
         Ok(RingSPSCState {
-            head: d.head as i64,
-            tail: d.tail as i64,
+            // The verified ring's own cursors, not the driver's (#62).
+            head: d.consumer.head() as i64,
+            tail: d.producer.tail() as i64,
             cached_head: d.cached_head as i64,
             cached_tail: d.cached_tail as i64,
             reserved: d.reserved as i64,
@@ -151,6 +155,23 @@ impl VerifiedDriver {
             0
         };
         (self.head, if take > 0 { write_window_len(self.tail, take) } else { 0 })
+    }
+
+    /// The verified ring's caches needn't equal the model's: it pops one item
+    /// at a time and has no partial reservation or buffer-end cut, so it
+    /// reloads at other moments. They must still keep INV-SEQ-04: each cache
+    /// lags its cursor, and the producer's window stays within `CAPACITY` of
+    /// its cached head.
+    fn check_caches(&self) {
+        let (head, tail) = (self.consumer.head(), self.producer.tail());
+        let (cached_head, cached_tail) = (self.producer.cached_head(), self.consumer.cached_tail());
+        assert!(cached_head <= head, "cached_head {cached_head} is past head {head}");
+        assert!(cached_tail <= tail, "cached_tail {cached_tail} is past tail {tail}");
+        assert!(
+            tail + self.reserved <= cached_head + CAPACITY,
+            "tail {tail} + {} runs more than a lap past cached_head {cached_head}",
+            self.reserved
+        );
     }
 
     /// Pops `k` items, checking each is the next one pushed.
@@ -259,7 +280,7 @@ fn simulation() {
     step = "stepLateClose",
     seed = "1729",
     max_samples = 20,
-    max_steps = 40
+    max_steps = 150
 )]
 fn simulation_deep() -> impl Driver {
     VerifiedDriver::default()
@@ -270,8 +291,20 @@ fn simulation_deep() -> impl Driver {
     main = "RingSPSC",
     step = "stepLateClose",
     seed = "314159",
-    max_steps = 40
+    max_steps = 150
 )]
 fn simulation_seed_variation() -> impl Driver {
+    VerifiedDriver::default()
+}
+
+/// The production driver's full-ring traces.
+#[quint_run(
+    spec = "../../crates/ringmpsc/tla/RingSPSC.qnt",
+    main = "RingSPSC",
+    step = "stepProducerHeavy",
+    seed = "2718",
+    max_steps = 150
+)]
+fn simulation_full_ring() -> impl Driver {
     VerifiedDriver::default()
 }

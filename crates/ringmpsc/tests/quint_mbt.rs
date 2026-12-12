@@ -25,7 +25,7 @@
 //! # Running
 //!
 //! ```bash
-//! # Run the three random-simulation tests
+//! # Run the random-simulation tests
 //! cargo test -p ringmpsc-rs --test quint_mbt --features quint-mbt --release
 //!
 //! # With verbose trace output (shows actions & state at each step)
@@ -38,7 +38,7 @@
 //! # Reproduce a specific trace (e.g., a failing one) with a fixed seed.
 //! # NOTE: Like QUINT_VERBOSE, QUINT_SEED is checked at *runtime* by the
 //! # test driver. The `simulation` test uses `runtime_seed()` instead of
-//! # the library's compile-time `gen_random_seed()`. The other two tests
+//! # the library's compile-time `gen_random_seed()`. The other tests
 //! # have seeds hardcoded in their `#[quint_run]` attribute.
 //! QUINT_SEED=42 cargo test -p ringmpsc-rs --test quint_mbt --features quint-mbt --release
 //! ```
@@ -58,18 +58,25 @@
 //!
 //! # State Mapping
 //!
-//! | Quint variable   | Driver field      | Checked against the real `Ring<u64>`             |
-//! |------------------|-------------------|--------------------------------------------------|
-//! | `hd`             | `head`            | items consumed, counted from real consume calls  |
-//! | `tl`             | `tail`            | items the real commits published                 |
-//! | `cached_head`    | `cached_head`     | mirrors the model (the real one is private)      |
-//! | `cached_tail`    | `cached_tail`     | the real `readable()` window must match it       |
-//! | `reserved`       | `reserved`        | the real `reserve` result's length (0 = `None`)  |
-//! | `written`        | `written`         | items pushed into the open reservation           |
-//! | `items_produced` | `items_produced`  | (the model's bound)                              |
-//! | `initialized`    | `initialized`     | slots of `[head, tail + written)` (INV-INIT-01)  |
-//! | `closed`         | `closed`          | the real `is_closed()`                           |
-//! | `close_bound`    | `close_bound`     | `tail + reserved` at the close                   |
+//! | Quint variable   | Where the driver gets it                                    |
+//! |------------------|-------------------------------------------------------------|
+//! | `hd`, `tl`       | the real ring's `head` and `tail` atomics                   |
+//! | `cached_head`    | the real ring's `cached_head`                               |
+//! | `cached_tail`    | the real ring's `cached_tail`                               |
+//! | `reserved`       | the open reservation's `len()` (0 when there is none)       |
+//! | `closed`         | the real `is_closed()`                                      |
+//! | `written`        | counted: items pushed into the open reservation             |
+//! | `items_produced` | counted: items pushed in all (the model's bound)            |
+//! | `initialized`    | tracked: slots pushed into and not yet consumed             |
+//! | `close_bound`    | the real `tail` plus `reserved`, saved at the close         |
+//!
+//! The cursors and caches are read from the ring after every step, through
+//! the test-only `Ring::mbt_state` (#62), so a wrong cursor or a cache that
+//! is never refreshed fails the step it happens in. That read also checks that
+//! the producer's copy of `tail` and the consumer's copy of `head` equal the
+//! atomics (INV-SEQ-05). A slot can't be asked whether it holds an item, so
+//! `initialized` is tracked by value: item `i` is the value `i`, and every
+//! consumed value must be the next one.
 //!
 //! The driver runs a one-producer `Channel<u64>`, so the producer's
 //! reservation (borrowed from the `Producer`) and the `Consumer` are separate
@@ -85,7 +92,7 @@
 #![cfg(feature = "quint-mbt")]
 
 use quint_connect::*;
-use ringmpsc_rs::{Channel, Config, Consumer, Producer, Reservation};
+use ringmpsc_rs::{Channel, Config, Consumer, Producer, Reservation, Ring, RingMbtState};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -145,16 +152,20 @@ struct RingSPSCState {
 
 impl State<RingSPSCDriver> for RingSPSCState {
     fn from_driver(driver: &RingSPSCDriver) -> quint_connect::Result<Self> {
+        let ring = driver.ring_state();
+        // INV-SEQ-05: each side's copy of its own index equals the atomic.
+        assert_eq!(ring.producer_tail, ring.tail, "the producer's copy of tail (INV-SEQ-05)");
+        assert_eq!(ring.consumer_head, ring.head, "the consumer's copy of head (INV-SEQ-05)");
         Ok(RingSPSCState {
-            head: driver.head as i64,
-            tail: driver.tail as i64,
-            cached_head: driver.cached_head as i64,
-            cached_tail: driver.cached_tail as i64,
-            reserved: driver.reserved as i64,
+            head: ring.head as i64,
+            tail: ring.tail as i64,
+            cached_head: ring.cached_head as i64,
+            cached_tail: ring.cached_tail as i64,
+            reserved: driver.reserved() as i64,
             written: driver.written as i64,
             items_produced: driver.items_produced as i64,
             initialized: driver.initialized.iter().map(|&i| i as i64).collect(),
-            closed: driver.closed,
+            closed: driver.is_closed(),
             close_bound: driver.close_bound as i64,
         })
     }
@@ -202,11 +213,6 @@ impl ProducerSide {
         };
         self.reservation.as_mut()
     }
-
-    /// Drops the open reservation unwritten and uncommitted.
-    fn release(&mut self) {
-        self.reservation = None;
-    }
 }
 
 impl Drop for ProducerSide {
@@ -218,23 +224,22 @@ impl Drop for ProducerSide {
     }
 }
 
-/// Runs each trace step on a real one-producer `Channel<u64>` and keeps the
-/// model's state beside it. Item `i` is the value `i`, so every consume also
-/// checks FIFO order.
+/// Runs each trace step on a real one-producer `Channel<u64>`. What the ring
+/// can report is read from it ([`RingSPSCDriver::ring_state`]); the fields
+/// here are only what it can't. Item `i` is the value `i`, so every consume
+/// also checks FIFO order.
 struct RingSPSCDriver {
     // Field order is drop order: the reservation goes before the channel.
     producer: ProducerSide,
     consumer: Consumer<u64>,
     channel: Channel<u64>,
-    head: u64,
-    tail: u64,
-    cached_head: u64,
-    cached_tail: u64,
-    reserved: u64,
+    /// Items pushed into the open reservation.
     written: u64,
+    /// Items pushed in all: the value of the next one.
     items_produced: u64,
+    /// Items consumed in all: the value expected next.
+    items_consumed: u64,
     initialized: BTreeSet<u64>,
-    closed: bool,
     close_bound: u64,
 }
 
@@ -247,52 +252,50 @@ impl Default for RingSPSCDriver {
             producer,
             consumer,
             channel,
-            head: 0,
-            tail: 0,
-            cached_head: 0,
-            cached_tail: 0,
-            reserved: 0,
             written: 0,
             items_produced: 0,
+            items_consumed: 0,
             initialized: BTreeSet::new(),
-            closed: false,
             close_bound: 0,
         }
     }
 }
 
-/// `read_window`'s length, as in the model: none when `t <= h`.
-fn read_window_len(h: u64, t: u64) -> u64 {
-    if t <= h {
-        0
-    } else {
-        (t - h).min(CAPACITY - h % CAPACITY)
-    }
-}
-
 impl RingSPSCDriver {
-    /// `reserve(n)`, or `reserve_up_to(n)` for a partial step; the
-    /// reservation stays open. Returns its length, 0 for `None`.
-    fn real_reserve(&mut self, n: u64, partial: bool) -> u64 {
-        self.producer
-            .reserve(n as usize, partial)
-            .map_or(0, |r| r.len() as u64)
+    fn ring(&self) -> &Ring<u64> {
+        self.channel.get_ring(0).expect("ring 0")
+    }
+
+    /// The real ring's cursors, caches and private copies.
+    fn ring_state(&self) -> RingMbtState {
+        // Safety: (INV-SW-01, INV-SW-02) the driver owns the channel's only
+        // producer and consumer and runs on one thread, so no producer or
+        // consumer call is running now. An open reservation is allowed.
+        unsafe { self.ring().mbt_state() }
+    }
+
+    /// The open reservation's length, 0 if there is none.
+    fn reserved(&self) -> u64 {
+        self.producer.reservation.as_ref().map_or(0, |r| r.len() as u64)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.ring().is_closed()
     }
 
     /// The ring's `close()` (what `Producer::close` calls).
     fn close(&mut self) {
-        let ring = self.channel.get_ring(0).expect("ring 0");
-        ring.close();
-        assert!(ring.is_closed());
-        self.closed = true;
-        self.close_bound = self.tail + self.reserved;
+        self.ring().close();
+        self.close_bound = self.ring_state().tail + self.reserved();
     }
 
-    fn consume(&mut self, k: u64) {
-        for seq in self.head..self.head + k {
-            self.initialized.remove(&(seq % CAPACITY));
+    /// Checks that `items` are the next ones pushed, in order.
+    fn consumed(&mut self, items: &[u64]) {
+        for &item in items {
+            assert_eq!(item, self.items_consumed, "items arrive in order");
+            assert!(self.initialized.remove(&(item % CAPACITY)), "item {item} was in the ring");
+            self.items_consumed += 1;
         }
-        self.head += k;
     }
 }
 
@@ -302,16 +305,17 @@ impl Driver for RingSPSCDriver {
     fn step(&mut self, step: &Step) -> quint_connect::Result {
         self.apply(step)?;
         if is_verbose() {
+            let ring = self.ring_state();
             eprintln!(
                 "  [{}] hd={} tl={} cached_head={} cached_tail={} reserved={} written={} closed={}",
                 step.action_taken,
-                self.head,
-                self.tail,
-                self.cached_head,
-                self.cached_tail,
-                self.reserved,
+                ring.head,
+                ring.tail,
+                ring.cached_head,
+                ring.cached_tail,
+                self.reserved(),
                 self.written,
-                self.closed
+                self.is_closed()
             );
         }
         Ok(())
@@ -319,7 +323,9 @@ impl Driver for RingSPSCDriver {
 }
 
 impl RingSPSCDriver {
-    /// Runs one trace step on the real ring and the mirrored state.
+    /// Runs one trace step on the real ring. The framework then compares
+    /// [`RingSPSCState::from_driver`] with the model's next state, which is
+    /// what checks the windows, counts, cursors and caches.
     fn apply(&mut self, step: &Step) -> quint_connect::Result {
         switch!(step {
             init => {
@@ -331,24 +337,18 @@ impl RingSPSCDriver {
             // -----------------------------------------------------------------
 
             producerReserve(n: i64, partial: bool) => {
-                let (n, want) = (n as u64, (n as u64).min(CAPACITY));
-                let len = self.real_reserve(n, partial);
-                if !self.closed {
-                    // The model's cache: kept on the fast path, reloaded on
-                    // the slow one.
-                    let fast_space = CAPACITY - (self.tail - self.cached_head);
-                    if fast_space < want {
-                        self.cached_head = self.head;
-                    }
+                // The result is compared as `reserved`: the model's 0 means
+                // the real call must return `None`.
+                if let Some(r) = self.producer.reserve(n as usize, partial) {
+                    assert!(!r.is_empty(), "a granted reservation has at least one slot");
                 }
-                self.reserved = len;
             },
 
             producerWrite => {
-                let seq = self.tail + self.written;
+                let seq = self.items_produced;
                 let r = self.producer.reservation.as_mut().expect("a reservation is open");
                 assert!(r.push(seq).is_ok(), "the reservation has room for the write");
-                self.initialized.insert(seq % CAPACITY);
+                assert!(self.initialized.insert(seq % CAPACITY), "the slot for item {seq} was free");
                 self.written += 1;
                 self.items_produced += 1;
             },
@@ -356,9 +356,6 @@ impl RingSPSCDriver {
             producerCommit => {
                 let r = self.producer.reservation.take().expect("a reservation is open");
                 assert_eq!(r.commit() as u64, self.written, "commit publishes what was written");
-                self.producer.release();
-                self.tail += self.written;
-                self.reserved = 0;
                 self.written = 0;
             },
 
@@ -371,30 +368,18 @@ impl RingSPSCDriver {
             // -----------------------------------------------------------------
 
             consumerRecv(k: i64) => {
-                let k = k as u64;
-                // recv reloads tail only when its cache shows nothing past head.
-                if self.cached_tail <= self.head {
-                    self.cached_tail = self.tail;
-                }
-                let expected = k.min(read_window_len(self.head, self.cached_tail));
                 let mut out = vec![u64::MAX; k as usize];
-                let got = self.consumer.recv(&mut out) as u64;
-                assert_eq!(got, expected, "recv count: the window the cached tail shows");
-                for (i, &item) in out[..got as usize].iter().enumerate() {
-                    assert_eq!(item, self.head + i as u64, "items arrive in order");
-                }
-                self.consume(got);
+                let got = self.consumer.recv(&mut out);
+                self.consumed(&out[..got]);
+                assert_eq!(self.ring_state().head, self.items_consumed, "head moves by recv's count");
             },
 
             consumerDrain(max: i64) => {
-                let head = self.head;
-                let mut next = head;
-                let got = self.consumer.consume_all_up_to(max as usize, |&item| {
-                    assert_eq!(item, next, "items arrive in order");
-                    next += 1;
-                }) as u64;
-                assert_eq!(got, (self.tail - head).min(max as u64), "consume_up_to count");
-                self.consume(got);
+                let mut out = Vec::new();
+                let got = self.consumer.consume_all_up_to(max as usize, |&item| out.push(item));
+                assert_eq!(got, out.len(), "consume_all_up_to returns what it handled");
+                self.consumed(&out);
+                assert_eq!(self.ring_state().head, self.items_consumed, "head moves by the drain's count");
             },
         })
     }
@@ -453,7 +438,7 @@ fn simulation() {
     }
 }
 
-/// 20 traces of up to 40 steps from `stepLateClose`, which closes only after
+/// 20 traces of up to 150 steps from `stepLateClose`, which closes only after
 /// half the items are written, so traces spend longer on an open ring. Fixed
 /// seed (`1729`), so the traces are reproducible.
 #[quint_run(
@@ -462,7 +447,7 @@ fn simulation() {
     step = "stepLateClose",
     seed = "1729",
     max_samples = 20,
-    max_steps = 40
+    max_steps = 150
 )]
 fn simulation_deep() -> impl Driver {
     RingSPSCDriver::default()
@@ -474,8 +459,23 @@ fn simulation_deep() -> impl Driver {
     main = "RingSPSC",
     step = "stepLateClose",
     seed = "314159",
-    max_steps = 40
+    max_steps = 150
 )]
 fn simulation_seed_variation() -> impl Driver {
+    RingSPSCDriver::default()
+}
+
+/// Traces from `stepProducerHeavy`: the producer outruns the consumer and
+/// nothing closes the ring, so it is often full. Every refused `reserve` must
+/// return `None`, and most traces write all `MAX_ITEMS` items, reusing every
+/// slot several times.
+#[quint_run(
+    spec = "tla/RingSPSC.qnt",
+    main = "RingSPSC",
+    step = "stepProducerHeavy",
+    seed = "2718",
+    max_steps = 150
+)]
+fn simulation_full_ring() -> impl Driver {
     RingSPSCDriver::default()
 }

@@ -57,8 +57,9 @@ module RingSPSC {
     /// Ring capacity (a power of two in the code).
     val CAPACITY = 4
 
-    /// Items the producer writes in all; bounds the state space.
-    val MAX_ITEMS = 8
+    /// Items the producer writes in all; bounds the state space. Six laps of
+    /// the buffer, so the MBT traces reuse each slot several times (#62).
+    val MAX_ITEMS = 24
 
     // =========================================================================
     // STATE
@@ -407,6 +408,20 @@ module RingSPSC {
         closeLate,
         consumerRecv,
         consumerDrain,
+    }
+
+    /// For the MBT traces only: the producer moves more often than the
+    /// consumer and nothing closes the ring, so it fills up and the producer
+    /// meets a full ring. The consumer may move in one step of four.
+    action stepProducerHeavy = {
+        nondet turn = 1.to(4).oneOf()
+        any {
+            producerReserve,
+            producerWrite,
+            producerCommit,
+            all { turn == 1, consumerRecv },
+            all { turn == 1, consumerDrain },
+        }
     }
 
     // =========================================================================

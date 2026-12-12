@@ -23,7 +23,7 @@ Each function has the same body as the corresponding expression in `crates/ringm
 
 ### `src/protocol.rs`: the SPSC protocol, as a VerusSync state machine
 
-This is the Verus counterpart of `crates/ringmpsc/tla/RingSPSC.qnt`. Quint model-checks that spec for `CAPACITY = 4, MAX_ITEMS = 8`. Here the invariants are proven **inductive**, so they hold for every capacity and every number of items.
+This is the Verus counterpart of `crates/ringmpsc/tla/RingSPSC.qnt`. Quint model-checks that spec for `CAPACITY = 4, MAX_ITEMS = 24`. Here the invariants are proven **inductive**, so they hold for every capacity and every number of items.
 
 | Quint action | Transition | Code |
 |---|---|---|
@@ -222,7 +222,7 @@ The proofs cover the verified ring; they don't say it *behaves like* the product
 
 | Test | What it does |
 |---|---|
-| `tests/mbt.rs` | replays the **same Quint traces** as the production `quint_mbt.rs` (`RingSPSC.qnt`, same seeds and steps) against the verified `spsc` halves, and compares state at every step. The verified ring has no `close`, no partial reservation and no buffer-end cut, so it checks that a reserve grants the spec's length (or nothing when the spec's does), that a commit publishes what was written, and that each `pop` returns the next item pushed. |
+| `tests/mbt.rs` | replays the **same Quint traces** as the production `quint_mbt.rs` (`RingSPSC.qnt`, same seeds and steps) against the verified `spsc` halves, and compares state at every step. `hd` and `tl` are read from the two halves; their caches are checked against INV-SEQ-04 instead of the model's values, because this ring may reload at other moments. The verified ring has no `close`, no partial reservation and no buffer-end cut, so it checks that a reserve grants the spec's length (or nothing when the spec's does), that a commit publishes what was written, and that each `pop` returns the next item pushed. |
 | `tests/differential.rs` | random operation sequences (`push`, batches with partial commits, abandon, `consume_up_to`, `readable`+`get`+`advance`, `recv`) applied to the **production `Ring`, the verified ring and a `VecDeque` model** at once. All three must agree after every step. Where production's contiguous slices legitimately differ, its result drives the verified ring in lockstep. |
 
 **Differential testing found two behavioral differences in the verified ring.** Neither is a safety issue: the proofs promise items in order, never "everything published." Both were fixed so the verified ring now behaves like production.
@@ -313,7 +313,7 @@ cargo verus focus     # verify this crate only (vstd is trusted)
 cargo verus verify    # verify vstd too, then this crate
 ```
 
-Expected output: `verification results:: 95 verified, 0 errors`.
+Expected output: `verification results:: 99 verified, 0 errors`.
 
 The verified rings also compile as ordinary Rust, with the ghost code erased.
 

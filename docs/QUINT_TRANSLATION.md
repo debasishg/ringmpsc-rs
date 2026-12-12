@@ -56,7 +56,7 @@ CONSTANTS Capacity, MaxItems
 ```quint
 // Quint — uses `val` for module-level constants (not `const`)
 val CAPACITY = 4
-val MAX_ITEMS = 8
+val MAX_ITEMS = 24
 ```
 
 ### 3. Invariants
@@ -359,7 +359,7 @@ Spec == Init /\ [][Next]_vars
 module RingSPSC {
     // Constants — Quint uses `val` for module-level constants
     val CAPACITY = 4
-    val MAX_ITEMS = 8
+    val MAX_ITEMS = 24
 
     // State variables — hd/tl instead of head/tail (reserved names in Quint ≥ 0.30.0)
     var hd: int

@@ -419,7 +419,7 @@ All invariants are conjuncts of `safetyInvariant`.
 ```bash
 cd crates/ringmpsc/tla
 
-# Exhaustive safety checking via TLC (about 4,000 states, requires Quint ≥ 0.31.0, JDK 21+)
+# Exhaustive safety checking via TLC (about 38,000 states, requires Quint ≥ 0.31.0, JDK 21+)
 quint verify RingSPSC.qnt --main=RingSPSC --invariant=safetyInvariant --backend=tlc
 
 # Exhaustive liveness checking via TLC (requires Quint ≥ 0.32.0, JDK 21+)
@@ -486,7 +486,7 @@ cargo test -p ringmpsc-rs --test property_tests --features stack-ring --release
 
 ### Quint Model-Based Testing
 
-The [tests/quint_mbt.rs](tests/quint_mbt.rs) driver replays traces generated from [tla/RingSPSC.qnt](tla/RingSPSC.qnt) against a real one-producer `Channel<u64>`, so a reservation stays open across steps while the consumer acts. It checks each reservation's length, every `recv` window and `consume_up_to` count, the `closed` flag, and FIFO order of values. Two of its three runs use `stepLateClose`, which closes only after half the items are written, so traces spend longer on an open ring.
+The [tests/quint_mbt.rs](tests/quint_mbt.rs) driver replays traces generated from [tla/RingSPSC.qnt](tla/RingSPSC.qnt) against a real one-producer `Channel<u64>`, so a reservation stays open across steps while the consumer acts. After every step it reads `head`, `tail`, `cached_head` and `cached_tail` from the ring itself, through the test-only `Ring::mbt_state` (feature `quint-mbt`), and compares them with the model, along with the open reservation's length and the `closed` flag. The same read checks INV-SEQ-05, and every consumed value must be the next one pushed. Two of its four runs use `stepLateClose`, which closes only after half the items are written, so traces spend longer on an open ring. A third uses `stepProducerHeavy`, which never closes and lets the producer outrun the consumer, so the ring is often full and `reserve` must return `None`.
 
 Independently, the spec embeds 10 `run` scenarios executed by `quint test` (their names carry a `Test` suffix because `quint test`'s default `--match` only selects names containing "Test"):
 

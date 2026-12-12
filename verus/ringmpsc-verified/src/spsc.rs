@@ -231,6 +231,17 @@ impl<T> Producer<T> {
         &&& self.tail as nat + self.res_len as nat <= u64::MAX
     }
 
+    /// The published tail: the producer's copy, which `wf()` ties to the
+    /// tokens for the atomic. For `tests/mbt.rs` (#62).
+    pub fn tail(&self) -> u64 {
+        self.tail
+    }
+
+    /// The producer's cache of `head`. For `tests/mbt.rs` (#62).
+    pub fn cached_head(&self) -> u64 {
+        self.cached_head
+    }
+
     pub fn capacity(&self) -> (n: usize)
         requires
             self.wf(),
@@ -539,6 +550,17 @@ impl<T> Consumer<T> {
             &&& self.held@[s].is_init()
             &&& self.held@[s].value() == t.held_values.value()[s - lo]
         }
+    }
+
+    /// The published head: the consumer's copy, which `wf()` ties to the
+    /// tokens for the atomic. For `tests/mbt.rs` (#62).
+    pub fn head(&self) -> u64 {
+        self.head
+    }
+
+    /// The consumer's cache of `tail`. For `tests/mbt.rs` (#62).
+    pub fn cached_tail(&self) -> u64 {
+        self.cached_tail
     }
 
     pub fn capacity(&self) -> (n: usize)

@@ -81,6 +81,9 @@ pub use metrics::MetricsSnapshot;
 pub use pacer::DrainPacer;
 pub use reservation::{CommitError, Reservation};
 pub use ring::Ring;
+#[cfg(feature = "quint-mbt")]
+#[doc(hidden)]
+pub use ring::RingMbtState;
 pub use gate::{SendGates, SendSection};
 pub use wake::{wake_flag, WakeConsumer, WakeFlag};
 
