@@ -110,7 +110,28 @@ impl StartGate {
 /// timed too (along with the join, which is the lesser error). If the count
 /// returned is still below `expected`, a producer stopped early, and the
 /// caller's assertion reports it.
-pub fn timed_round<P>(producers: Vec<P>, expected: u64, mut drain: impl FnMut() -> usize) -> (Duration, u64)
+pub fn timed_round<P>(producers: Vec<P>, expected: u64, drain: impl FnMut() -> usize) -> (Duration, u64)
+where
+    P: FnOnce() + Send + 'static,
+{
+    let mut backoff = Backoff::new();
+    timed_round_with(producers, expected, drain, |n| {
+        if n > 0 {
+            backoff.reset();
+        } else {
+            backoff.snooze();
+        }
+    })
+}
+
+/// [`timed_round`] with the consumer's waiting replaced: `wait(n)` runs after
+/// each drain that returned `n` items and left the round unfinished.
+pub fn timed_round_with<P>(
+    producers: Vec<P>,
+    expected: u64,
+    mut drain: impl FnMut() -> usize,
+    mut wait: impl FnMut(usize),
+) -> (Duration, u64)
 where
     P: FnOnce() + Send + 'static,
 {
@@ -133,7 +154,6 @@ where
     let start = Instant::now();
     gate.open();
     let mut received = 0u64;
-    let mut backoff = Backoff::new();
     let mut elapsed = None;
     while received < expected {
         let finished = handles.iter().all(JoinHandle::is_finished);
@@ -141,12 +161,10 @@ where
         received += n as u64;
         if received >= expected {
             elapsed = Some(start.elapsed());
-        } else if n > 0 {
-            backoff.reset();
-        } else if finished {
+        } else if n == 0 && finished {
             break;
         } else {
-            backoff.snooze();
+            wait(n);
         }
     }
 
