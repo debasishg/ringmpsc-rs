@@ -11,6 +11,8 @@
 #      be built but never audited).
 #   5. Fails if a `[lean: thm]` citation in src/ names no theorem in RingLean/,
 #      or isn't closed on its line.
+#   6. Fails if ring.rs or stack_ring.rs does wrapping arithmetic on sequence
+#      numbers itself instead of calling window.rs.
 #
 # Needs the Aeneas release pinned in lakefile.toml, unpacked at $AENEAS_DIR
 # (default ~/tools/aeneas; it bundles `aeneas`, `charon` and `charon-driver`),
@@ -138,4 +140,17 @@ while IFS= read -r thm; do
 done <<< "$cited"
 [[ $status -eq 0 ]] || exit 1
 echo "    $(echo "$cited" | wc -w | tr -d ' ') cited theorems found"
+
+echo "==> index arithmetic"
+# The rings must take every index and sequence number from window.rs, where it
+# is proved (#65). `free_space` and `write_window` are private there, so the
+# compiler enforces that for the reserve decision; this catches the rest, as
+# long as it is written with `wrapping_add` or `wrapping_sub`. A plain `tail + n`
+# gets past it. Comment lines are skipped.
+if raw="$(cd "$crate_dir/src" && grep -nE 'wrapping_(add|sub)' ring.rs stack_ring.rs \
+    | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//')"; then
+    echo "error: index arithmetic outside window.rs; use window::advance_seq or window::occupancy:"
+    echo "$raw"
+    exit 1
+fi
 echo "==> all window theorems proved"

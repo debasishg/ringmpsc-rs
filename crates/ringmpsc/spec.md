@@ -69,7 +69,10 @@ On non-NUMA platforms (macOS, Windows), `NumaAllocator` must produce a valid buf
 ```
 The number of items in the ring never exceeds capacity and is never negative.
 
-**Verified by**: `len()`, `is_full()`, `is_empty()` methods
+**Verified by**:
+- Lean: `commit_bound` (a commit of up to the open reservation's length keeps `tail - head ≤ capacity`, for any `head` at or past the view the reservation was decided by).
+- Quint: `boundedCount`.
+- `debug_assert_bounded_count!` in `commit`, and `assert_head_not_past_tail!` (also on in release builds) in `advance`.
 
 ### INV-SEQ-02: Monotonic Progress
 ```
@@ -89,11 +92,12 @@ Using u64 sequences instead of wrapped indices prevents ABA problem. At 10 billi
 ```
 cached_head ≤ head    and    0 ≤ (tail - cached_head) ≤ capacity
 ```
-The producer's cached copy of `head` lags the real `head`, but `tail` never runs more than `capacity` past it. The lag holds because the cache is only ever set to a value loaded from `head`, which only moves forward (INV-SEQ-02). The bound holds because the producer only reserves within `free_space(tail, cached_head)`, so it never commits past `cached_head + capacity`; and each refresh sets `cached_head` to the real `head`, where INV-SEQ-01 gives the same bound.
+The producer's cached copy of `head` lags the real `head`, but `tail` never runs more than `capacity` past it. The lag holds because the cache is only ever set to a value loaded from `head`, which only moves forward (INV-SEQ-02). The bound holds because the producer only reserves what `window::reserve_window` allows for `cached_head`, so it never commits past `cached_head + capacity`; and each refresh sets `cached_head` to the real `head`, where INV-SEQ-01 gives the same bound.
 
-These are the `hlag` and `hstale` premises of the Lean theorem `free_space_stale_conservative`, which shows that a stale `cached_head` never reports more free space than the real `head`.
+These are the `hlag` and `hview` premises of the Lean theorem `reserve_window_disjoint`, which shows that a reservation decided by a stale `cached_head` never touches an unread slot. `free_space_stale_conservative` states the same two (`hlag`, `hstale`) for the free space alone.
 
 **Verified by**:
+- Lean: `commit_bound` proves that a commit keeps the bound, given that it held at the `reserve`. The lag is assumed there.
 - Quint: `cachesLag` (the lag) and `cacheBound` (the bound), both part of `safetyInvariant` in `tla/RingSPSC.qnt`. Verus's `caches_lag` covers the lag only.
 - `debug_assert_cached_head_lags!` and `debug_assert_cached_head_bound!` in the `reserve` fast path of `Ring` and `StackRing`. They are `debug_assert!`s, so a plain `--release` build compiles them out. CI's `test ringmpsc with debug assertions` step runs the ringmpsc tests optimized but with `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true`, so they are checked on every push; Miri runs them too.
 
@@ -220,9 +224,9 @@ Head never passes tail: `advance(n)` requires `n ≤ tail - head`.
 
 A reservation is never empty: `Some` holds at least one slot.
 
-The crate-internal `reserve_up_to(n)` (`Ring::reserve_up_to_shared`, `StackRing::reserve_up_to`) may also come up short because fewer than `n` slots are free. It reserves `min(n, free space, capacity)` (and still stops at the end of the buffer) and returns `None` only when nothing is free, `n` is 0, or the ring is closed. Batch `send` loops over it, so a batch larger than the free space sends what fits (#50). Both sizes stay within `free_space`, which is what `make_reservation`'s safety argument (`reservation_disjoint`) needs.
+The crate-internal `reserve_up_to(n)` (`Ring::reserve_up_to_shared`, `StackRing::reserve_up_to`) may also come up short because fewer than `n` slots are free. It reserves `min(n, free space, capacity)` (and still stops at the end of the buffer) and returns `None` only when nothing is free, `n` is 0, or the ring is closed. Batch `send` loops over it, so a batch larger than the free space sends what fits (#50). Both are decided by `window::reserve_window`, which `Ring` and `StackRing` share.
 
-**Verified by**: `debug_assert_reservation_progress!` in both batch `send` loops (every pass writes at least one item), and the #50 unit and Miri tests (`send_*`, `reserve_is_still_all_or_nothing`, `miri_*_send_larger_than_free_space_across_the_wrap`).
+**Verified by**: Lean `request_len_spec` and `reserve_window_spec` (the exact length, when the result is `None`, and that `Some` is never empty) and `reserve_window_disjoint` (the window holds no unread slot); `debug_assert_reservation_progress!` in both batch `send` loops (every pass writes at least one item), and the #50 unit and Miri tests (`send_*`, `reserve_is_still_all_or_nothing`, `miri_*_send_larger_than_free_space_across_the_wrap`).
 
 **Critical Pattern**:
 ```rust
@@ -339,17 +343,17 @@ consumer: flag = 1;          fence(SeqCst);  recheck rings;  park
 | INV-MEM-01 | Manual inspection (no runtime check possible) | N/A (structural) |
 | INV-MEM-02 | Compile-time assertions | `config.rs`, `stack_ring.rs` |
 | INV-MEM-03 | Structural (no resize API) | N/A (structural) |
-| INV-SEQ-01 | [tests/integration_tests.rs](tests/integration_tests.rs) | `invariants.rs` → `ring.rs`, `stack_ring.rs` |
+| INV-SEQ-01 | Lean `commit_bound`; [tests/integration_tests.rs](tests/integration_tests.rs) | `invariants.rs` → `ring.rs`, `stack_ring.rs` |
 | INV-SEQ-02 | [tests/integration_tests.rs](tests/integration_tests.rs) | `invariants.rs` → `ring.rs`, `stack_ring.rs` |
 | INV-SEQ-03 | [tests/integration_tests.rs](tests/integration_tests.rs) | `invariants.rs` → `ring.rs`, `stack_ring.rs` |
-| INV-SEQ-04 | Lean `free_space_stale_conservative` (premises `hlag` and `hstale`, assumed there); Quint `cachesLag` and `cacheBound`; dynamically in debug builds, under Miri, and in CI's optimized `test ringmpsc with debug assertions` step | `invariants.rs` → `ring.rs`, `stack_ring.rs` (`reserve` fast path) |
+| INV-SEQ-04 | Lean `commit_bound` (a commit keeps the bound; the lag is a premise); Quint `cachesLag` and `cacheBound`; dynamically in debug builds, under Miri, and in CI's optimized `test ringmpsc with debug assertions` step | `invariants.rs` → `ring.rs`, `stack_ring.rs` (`reserve` fast path) |
 | INV-SEQ-05 | `debug_assert_shadow_matches!` (debug builds, Miri, CI's debug-assertion step); loom, whose cells report a copy read by the wrong side | `invariants.rs` → `ring.rs`, `stack_ring.rs` (every read of a copy) |
 | INV-INIT-01 | [tests/miri_tests.rs](tests/miri_tests.rs) (UB detection) | `invariants.rs` → `ring.rs`, `stack_ring.rs` |
 | INV-INIT-02 | [tests/miri_tests.rs](tests/miri_tests.rs) (UB detection) | N/A (reservation API prevents) |
 | INV-INIT-03 | Structural (borrow checker) | N/A (structural) |
 | INV-SW-* | [tests/loom_tests.rs](tests/loom_tests.rs) on the real `Ring`, `StackRing` and `Channel` (`src/sync.rs`; interleavings up to 2 preemptions): a wrap test per consume path (`consume_all`, `_owned`, `_up_to`, `_up_to_owned`, `recv`; on `StackChannel` also `peek`/`advance`), partial reservations, partial batch `send`, `close` racing push, `len()` and `is_empty()` from an observer thread, a drain after the producer closes its ring. Each ring records its buffer accesses in one loom cell per slot, so loom reports two sides touching a slot without a happens-before edge | N/A (checked by loom) |
 | INV-ORD-* | The same loom tests. `scripts/loom-mutation-check.sh` weakens each Release/Acquire on `tail` and `head` in `ring.rs` and `stack_ring.rs`, and on the rings' and channels' `closed` flags, to Relaxed, one at a time (29), and fails unless the loom test named for it reports a causality violation or fails its own assertion | N/A (checked by loom) |
-| INV-RES-01 | [tla/RingSPSC.qnt](tla/RingSPSC.qnt) (`reservationContiguous`, `writtenWithinReservation`, `reservationDisjoint`); `prop_partial_reservation`; #50 tests (`send_*`, `reserve_is_still_all_or_nothing`, `miri_*_send_larger_than_free_space_across_the_wrap`) | `invariants.rs` → `ring.rs`, `stack_channel.rs` (`debug_assert_reservation_progress!` in batch `send`) |
+| INV-RES-01 | Lean `reserve_window_spec`, `reserve_window_disjoint`; [tla/RingSPSC.qnt](tla/RingSPSC.qnt) (`reservationContiguous`, `writtenWithinReservation`, `reservationDisjoint`); `prop_partial_reservation`; #50 tests (`send_*`, `reserve_is_still_all_or_nothing`, `miri_*_send_larger_than_free_space_across_the_wrap`) | `invariants.rs` → `ring.rs`, `stack_channel.rs` (`debug_assert_reservation_progress!` in batch `send`) |
 | INV-RES-02 | Structural (Drop impl) | N/A (structural) |
 | INV-RES-03 | [tests/miri_tests.rs](tests/miri_tests.rs) | `invariants.rs` → `reservation.rs` |
 | INV-RES-04 | [tests/miri_overlap_test.rs](tests/miri_overlap_test.rs) (under Miri) | N/A (a live borrow can't be tested at run time) |

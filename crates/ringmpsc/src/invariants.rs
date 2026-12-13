@@ -35,9 +35,10 @@ macro_rules! debug_assert_bounded_count {
 /// Assert that `tail` is at most `capacity` past the producer's cached head.
 ///
 /// **Invariant**: `0 ≤ (tail - cached_head) ≤ capacity`. The producer only
-/// reserves within `free_space(tail, cached_head)`, so `tail` never runs more
-/// than `capacity` past its cached view of `head`. This is the `hstale`
-/// premise of the Lean theorem `free_space_stale_conservative`.
+/// reserves what `window::reserve_window` allows for `cached_head`, so `tail`
+/// never runs more than `capacity` past its cached view of `head`. This is the
+/// `hview` premise of the Lean theorem `reserve_window_disjoint`, and
+/// `commit_bound` proves that a commit keeps it.
 ///
 /// Used in: the `reserve` fast path of `Ring` and `StackRing`
 macro_rules! debug_assert_cached_head_bound {
@@ -57,7 +58,7 @@ macro_rules! debug_assert_cached_head_bound {
 /// **Invariant**: `cached_head ≤ head` (INV-SEQ-04). The cache is only ever
 /// set to a value loaded from `head`, and `head` only moves forward
 /// (INV-SEQ-02), so a stale copy is a lower bound. This is the `hlag`
-/// premise of the Lean theorem `free_space_stale_conservative`.
+/// premise of the Lean theorem `reserve_window_disjoint`.
 ///
 /// `$head` is only evaluated in debug builds, so passing a load of the
 /// consumer's `head` costs nothing in release. A `Relaxed` load is enough:

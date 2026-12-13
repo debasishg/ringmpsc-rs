@@ -491,20 +491,20 @@ impl<T, const N: usize> StackRing<T, N> {
     }
 
     /// The body of `reserve` (`partial = false`: all `n` slots or `None`)
-    /// and `reserve_up_to` (`partial = true`: up to `n`). Either way it never
-    /// asks for more than `free_space` reports, against the cached head or
-    /// the refreshed one, which `make_reservation`'s safety argument needs.
+    /// and `reserve_up_to` (`partial = true`: up to `n`).
+    /// `window::reserve_window` makes the whole decision, by the cached head
+    /// and then, if that doesn't show enough space, by a fresh one. This
+    /// function only supplies the two views.
     ///
     /// # Safety
     ///
     /// Same as [`reserve`](Self::reserve).
     #[inline]
     unsafe fn reserve_impl(&self, n: usize, partial: bool) -> Option<(*mut T, usize)> {
-        if n == 0 || (!partial && n > N) || self.is_closed() {
+        let want = crate::window::request_len(n, partial, N);
+        if want == 0 || self.is_closed() {
             return None;
         }
-        // A partial reservation never needs more than the whole buffer.
-        let n = if n > N { N } else { n };
 
         // Safety: the caller is the producer (this function's
         // contract, INV-SW-01): it alone reads and writes its copy of
@@ -515,14 +515,14 @@ impl<T, const N: usize> StackRing<T, N> {
         // SAFETY: cached_head is only written by the producer (this code path)
         // (INV-SW-01).
         let cached_head = self.cached_head.with(|p| *p);
-        // INV-SEQ-04: the premise that makes a stale cached_head safe to use
-        // [lean: free_space_stale_conservative].
+        // INV-SEQ-04: the premises that make a stale cached_head safe to use
+        // [lean: reserve_window_disjoint].
         crate::invariants::debug_assert_cached_head_bound!(tail, cached_head, N);
         crate::invariants::debug_assert_cached_head_lags!(cached_head, self.head.load(Ordering::Relaxed));
-        let space = crate::window::free_space(tail, cached_head, N);
-
-        if space >= n {
-            return Some(self.make_reservation(tail, n));
+        // Not `partial` here: if the cached head can't cover all of `want`,
+        // refresh it before settling for less.
+        if let Some((idx, len)) = crate::window::reserve_window(tail, cached_head, want, false, N) {
+            return Some(self.make_reservation(idx, len));
         }
 
         // Slow path: refresh cache from consumer's head
@@ -530,35 +530,32 @@ impl<T, const N: usize> StackRing<T, N> {
         // Safety: only the producer writes cached_head (INV-SW-01).
         self.cached_head.with_mut(|p| *p = head);
 
-        let space = crate::window::free_space(tail, head, N);
-        let take = if space >= n {
-            n
-        } else if partial && space > 0 {
-            space
-        } else {
-            return None;
-        };
+        let (idx, len) = crate::window::reserve_window(tail, head, want, partial, N)?;
 
-        Some(self.make_reservation(tail, take))
+        Some(self.make_reservation(idx, len))
     }
 
-    /// Internal: Create reservation pointer and contiguous length.
+    /// Internal: pointer and length of the reservation `(idx, len)`.
+    ///
+    /// # Safety
+    ///
+    /// Only the ring's producer may call this, with no reservation
+    /// outstanding (INV-SW-01). `(idx, len)` must come from
+    /// `window::reserve_window` for the current `tail` and a view of `head`
+    /// with `view ≤ head` and `tail - view ≤ N` (INV-SEQ-01, INV-SEQ-04).
     #[inline]
-    unsafe fn make_reservation(&self, tail: u64, n: usize) -> (*mut T, usize) {
-        // Contiguous slots available before wrap-around. [idx, idx+contiguous)
-        // is within the buffer and disjoint from the consumer's [head, tail)
-        // (INV-MEM-02, INV-SEQ-01, and INV-ORD-03 with INV-SEQ-03 for
-        // `head ≤ tail` without wrap). `reserve_impl` never asks for more than
-        // `free_space` against the cached or refreshed head. The cached one is
-        // conservative because `cached_head ≤ head` and
-        // `tail - cached_head ≤ N` (INV-SEQ-04).
-        // [lean: write_window_spec, reservation_disjoint, free_space_stale_conservative]
-        let (idx, contiguous) = crate::window::write_window(tail, n, N);
-        self.slots.touch(idx, contiguous);
+    unsafe fn make_reservation(&self, idx: usize, len: usize) -> (*mut T, usize) {
+        // [idx, idx+len) is within the buffer and disjoint from the consumer's
+        // [head, tail) (INV-MEM-02, INV-SEQ-01, and INV-ORD-03 with INV-SEQ-03
+        // for `head ≤ tail` without wrap), whether the window was decided by
+        // the refreshed head or by the cached one, which may lag:
+        // `cached_head ≤ head` and `tail - cached_head ≤ N` (INV-SEQ-04).
+        // [lean: reserve_window_spec, reserve_window_disjoint]
+        self.slots.touch(idx, len);
 
-        // Safety: idx is masked by N - 1, so idx < N (INV-MEM-02).
+        // Safety: idx < N (INV-MEM-02) [lean: reserve_window_spec].
         let ptr = self.slot_ptr(idx);
-        (ptr, contiguous)
+        (ptr, len)
     }
 
     /// Commit `n` elements that were written after a successful `reserve()`.
@@ -587,11 +584,12 @@ impl<T, const N: usize> StackRing<T, N> {
         // contract, INV-SW-01): it alone reads and writes its copy of
         // tail (INV-SEQ-05).
         let tail = unsafe { self.producer_tail() };
-        let new_tail = tail.wrapping_add(n as u64);
+        let new_tail = crate::window::advance_seq(tail, n);
         let head = self.head.load(Ordering::Relaxed);
 
-        // INV-SEQ-01: Bounded Count - items in ring never exceed capacity
-        debug_assert_bounded_count!(new_tail.wrapping_sub(head) as usize, N);
+        // INV-SEQ-01: Bounded Count - items in ring never exceed capacity.
+        // Proved for `n` up to the open reservation's length [lean: commit_bound].
+        debug_assert_bounded_count!(crate::window::occupancy(new_tail, head), N);
 
         // INV-SEQ-02: Monotonic Progress - tail only increases
         debug_assert_monotonic!("tail", tail, new_tail);
@@ -700,7 +698,7 @@ impl<T, const N: usize> StackRing<T, N> {
         // enough: tail only grows, so a stale value only makes this stricter,
         // and advance never reads the slots it moves past.
         assert_head_not_past_tail!(head, n, tail);
-        let new_head = head.wrapping_add(n as u64);
+        let new_head = crate::window::advance_seq(head, n);
 
         // INV-SEQ-02: Monotonic Progress - head only increases
         debug_assert_monotonic!("head", head, new_head);
@@ -811,11 +809,11 @@ impl<T, const N: usize> StackRing<T, N> {
         }
 
         let to_consume = crate::window::consume_count(avail, max);
-        let end = head.wrapping_add(to_consume as u64);
+        let end = crate::window::advance_seq(head, to_consume);
         // Safety: the caller follows the consumer contract, and `[head, end)`
-        // lies in `[head, tail)`, which the producer published: the Acquire
-        // load of `tail` above synchronizes with its Release store
-        // (INV-INIT-01).
+        // lies in `[head, tail)` [lean: consume_end_le_tail], which the producer
+        // published: the Acquire load of `tail` above synchronizes with its
+        // Release store (INV-INIT-01).
         unsafe { self.drain(head, end, |item| handler(&item)) };
         to_consume
     }
@@ -902,7 +900,7 @@ impl<T, const N: usize> Drop for StackRing<T, N> {
                 let slot = self.buffer[idx].get_mut();
                 slot.assume_init_drop();
             }
-            pos = pos.wrapping_add(1);
+            pos = crate::window::advance_seq(pos, 1);
         }
     }
 }
