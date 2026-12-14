@@ -1,7 +1,10 @@
 //! Pure index and window arithmetic for `Ring` and `StackRing`.
 //!
 //! Every buffer index and every slice length the rings hand to `unsafe` code
-//! is computed here. The functions are safe, pure, and free of generics,
+//! is computed here, and so is every new value of `head` and `tail`. That
+//! includes the producer's decision how much to reserve (`reserve_window`,
+//! #65): `free_space` and `write_window` are private, so the rings can't
+//! combine them in their own way. The functions are safe, pure, and free of generics,
 //! pointers and atomics, so they can be translated to Lean by Charon and
 //! Aeneas and proved for all inputs (see `RINGLEAN_DESIGN.md`, Phase 0).
 //!
@@ -62,11 +65,13 @@ pub(crate) const fn occupancy(tail: u64, head: u64) -> usize {
 /// - `free_space(tail, head, cap) ≤ cap`
 /// - if `tail - head ≤ cap`: `occupancy(tail, head) + free_space(..) == cap`,
 ///   so a reservation of `n ≤ free_space` slots at `tail` does not reach `head + cap`
+///
+/// Private: the rings go through `reserve_window`.
 #[inline]
 #[must_use]
 // Written as `if`/`else`, not `saturating_sub`, so Aeneas needs no model of it.
 #[allow(clippy::implicit_saturating_sub)]
-pub(crate) const fn free_space(tail: u64, head: u64, cap: usize) -> usize {
+const fn free_space(tail: u64, head: u64, cap: usize) -> usize {
     let used = occupancy(tail, head);
     if used >= cap {
         0
@@ -88,13 +93,107 @@ pub(crate) const fn free_space(tail: u64, head: u64, cap: usize) -> usize {
 /// - `idx + len ≤ cap`
 /// - `len ≤ n`
 /// - `n ≥ 1 → len ≥ 1`
+///
+/// Private: the rings go through `reserve_window`.
 #[inline]
 #[must_use]
-pub(crate) const fn write_window(tail: u64, n: usize, cap: usize) -> (usize, usize) {
+const fn write_window(tail: u64, n: usize, cap: usize) -> (usize, usize) {
     let idx = slot_index(tail, cap - 1);
     let room = cap - idx;
     let len = if n < room { n } else { room };
     (idx, len)
+}
+
+/// Slots to ask `reserve_window` for when the caller wants `n`. 0 means the
+/// request can't be met however empty the ring is.
+///
+/// All-or-nothing (`partial == false`): `n`, or 0 if `n` exceeds the capacity.
+/// Partial: `min(n, cap)`, since a reservation never needs more than the
+/// whole buffer.
+///
+/// # Proves
+/// - the value above, exactly
+/// - `request_len(n, partial, cap) ≤ cap` and `≤ n`
+#[inline]
+#[must_use]
+pub(crate) const fn request_len(n: usize, partial: bool, cap: usize) -> usize {
+    if n > cap {
+        if partial {
+            cap
+        } else {
+            0
+        }
+    } else {
+        n
+    }
+}
+
+/// The producer's whole reservation decision: the buffer window `(idx, len)`
+/// for `want` slots at `tail`, given one view of `head`. `None` if that view
+/// doesn't allow it.
+///
+/// With `partial == false` it takes `want` slots or none. With
+/// `partial == true` it takes the free slots if there are fewer than `want`.
+/// Either way `len` may be shorter still, where the window meets the end of
+/// the buffer (INV-RES-01).
+///
+/// `head_view` may be the producer's cached copy of `head` or a fresh load.
+/// `reserve_impl` calls this once with each, so the fast path never loads the
+/// consumer's `head`.
+///
+/// # Requires
+/// - `cap` a power of two
+/// - `tail - head_view ≤ cap` (INV-SEQ-01 for a fresh `head`, INV-SEQ-04 for
+///   the cached one)
+/// - for the disjointness below: `head_view ≤ head ≤ tail` (INV-SEQ-04,
+///   INV-ORD-03)
+///
+/// # Proves
+/// - `None` exactly when `want == 0`, or fewer than `want` slots are free by
+///   `head_view` and either `partial` is off or none is free
+/// - otherwise `idx = tail mod cap`, `idx + len ≤ cap`, `1 ≤ len ≤ want` and
+///   `len ≤ cap - (tail - head_view)`
+/// - the window shares no slot with the consumer's `[head, tail)`
+/// - committing `n ≤ len` slots keeps `tail - head_view ≤ cap`
+#[inline]
+#[must_use]
+pub(crate) const fn reserve_window(
+    tail: u64,
+    head_view: u64,
+    want: usize,
+    partial: bool,
+    cap: usize,
+) -> Option<(usize, usize)> {
+    let space = free_space(tail, head_view, cap);
+    let take = if space >= want {
+        want
+    } else if partial {
+        space
+    } else {
+        0
+    };
+    if take == 0 {
+        None
+    } else {
+        Some(write_window(tail, take, cap))
+    }
+}
+
+/// The sequence number `n` after `seq`: the new `tail` of a commit, the new
+/// `head` of a consume, or the end of a bounded consume.
+///
+/// # Requires
+/// No `u64` wrap (INV-SEQ-03), so the result is exact.
+///
+/// # Proves
+/// - `advance_seq(seq, n) == seq + n`
+/// - a commit of `n ≤ len` slots of a `reserve_window` reservation stays
+///   within `head + cap` (INV-SEQ-01)
+/// - `advance_seq(head, consume_count(occupancy(tail, head), max)) ≤ tail`
+#[inline]
+#[must_use]
+pub(crate) const fn advance_seq(seq: u64, n: usize) -> u64 {
+    seq.wrapping_add(n as u64)
 }
 
 /// Buffer window `(idx, len)` of the readable items at `head`, given the
@@ -213,6 +312,82 @@ mod tests {
                     assert!(len <= n);
                     if n >= 1 {
                         assert!(len >= 1);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn request_len_clamps_or_refuses() {
+        for cap in CAPS {
+            for n in 0..=2 * cap + 1 {
+                assert_eq!(request_len(n, true, cap), n.min(cap));
+                assert_eq!(request_len(n, false, cap), if n <= cap { n } else { 0 });
+            }
+        }
+    }
+
+    #[test]
+    fn reserve_window_takes_what_the_view_allows() {
+        for cap in CAPS {
+            for view in seqs(cap) {
+                for used in 0..=cap {
+                    let tail = view.wrapping_add(used as u64);
+                    let space = cap - used;
+                    for want in 0..=cap + 1 {
+                        for partial in [false, true] {
+                            let take = match (space >= want, partial) {
+                                (true, _) => want,
+                                (false, true) => space,
+                                (false, false) => 0,
+                            };
+                            let idx = (tail % cap as u64) as usize;
+                            let expected = (take > 0).then(|| (idx, take.min(cap - idx)));
+                            assert_eq!(
+                                reserve_window(tail, view, want, partial, cap),
+                                expected,
+                                "tail {tail} view {view} want {want} partial {partial} cap {cap}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reserve_window_misses_unread_slots_and_commit_stays_bounded() {
+        for cap in [1usize, 2, 4, 8] {
+            let c = cap as u64;
+            for view in 0..=2 * c {
+                for tail in view..=view + c {
+                    for head in view..=tail {
+                        let Some((idx, len)) = reserve_window(tail, view, cap, true, cap) else {
+                            continue;
+                        };
+                        for seq in head..tail {
+                            let slot = slot_index(seq, cap - 1);
+                            assert!(slot < idx || slot >= idx + len, "unread slot reserved");
+                        }
+                        let new_tail = advance_seq(tail, len);
+                        assert!(new_tail - view <= c);
+                        assert!(occupancy(new_tail, head) <= cap);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_consume_ends_by_tail() {
+        for cap in CAPS {
+            for head in 0..=2 * cap as u64 {
+                for used in 0..=cap as u64 {
+                    let tail = head + used;
+                    for max in 0..=cap + 1 {
+                        let n = consume_count(occupancy(tail, head), max);
+                        assert!(advance_seq(head, n) <= tail);
                     }
                 }
             }

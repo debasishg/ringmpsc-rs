@@ -22,20 +22,20 @@ set_option maxRecDepth 2048
 namespace ringmpsc_rs
 
 /-- [ringmpsc_rs::window::slot_index]:
-    Source: 'crates/ringmpsc/src/window.rs', lines 38:0-40:1 -/
+    Source: 'crates/ringmpsc/src/window.rs', lines 41:0-43:1 -/
 def window.slot_index
   (seq : Std.U64) (mask : Std.Usize) : Result Std.Usize := do
   let i ← lift (UScalar.cast .Usize seq)
   ok (i &&& mask)
 
 /-- [ringmpsc_rs::window::occupancy]:
-    Source: 'crates/ringmpsc/src/window.rs', lines 49:0-51:1 -/
+    Source: 'crates/ringmpsc/src/window.rs', lines 52:0-54:1 -/
 def window.occupancy (tail : Std.U64) (head : Std.U64) : Result Std.Usize := do
   let i ← lift (core.num.U64.wrapping_sub tail head)
   ok (UScalar.cast .Usize i)
 
 /-- [ringmpsc_rs::window::free_space]:
-    Source: 'crates/ringmpsc/src/window.rs', lines 69:0-76:1 -/
+    Source: 'crates/ringmpsc/src/window.rs', lines 74:0-81:1 -/
 def window.free_space
   (tail : Std.U64) (head : Std.U64) (cap : Std.Usize) : Result Std.Usize := do
   let used ← window.occupancy tail head
@@ -44,7 +44,7 @@ def window.free_space
   else cap - used
 
 /-- [ringmpsc_rs::window::write_window]:
-    Source: 'crates/ringmpsc/src/window.rs', lines 93:0-98:1 -/
+    Source: 'crates/ringmpsc/src/window.rs', lines 100:0-105:1 -/
 def window.write_window
   (tail : Std.U64) (n : Std.Usize) (cap : Std.Usize) :
   Result (Std.Usize × Std.Usize)
@@ -56,8 +56,45 @@ def window.write_window
   then ok (idx, n)
   else ok (idx, room)
 
+/-- [ringmpsc_rs::window::request_len]:
+    Source: 'crates/ringmpsc/src/window.rs', lines 119:0-129:1 -/
+def window.request_len
+  (n : Std.Usize) («partial» : Bool) (cap : Std.Usize) :
+  Result Std.Usize
+  := do
+  if n > cap
+  then if «partial»
+       then ok cap
+       else ok 0#usize
+  else ok n
+
+/-- [ringmpsc_rs::window::reserve_window]:
+    Source: 'crates/ringmpsc/src/window.rs', lines 160:0-180:1 -/
+def window.reserve_window
+  (tail : Std.U64) (head_view : Std.U64) (want : Std.Usize)
+  («partial» : Bool) (cap : Std.Usize) :
+  Result (Option (Std.Usize × Std.Usize))
+  := do
+  let space ← window.free_space tail head_view cap
+  let take ←
+    if space >= want
+    then ok want
+    else if «partial»
+         then ok space
+         else ok 0#usize
+  if take = 0#usize
+  then ok none
+  else let p ← window.write_window tail take cap
+       ok (some p)
+
+/-- [ringmpsc_rs::window::advance_seq]:
+    Source: 'crates/ringmpsc/src/window.rs', lines 195:0-197:1 -/
+def window.advance_seq (seq : Std.U64) (n : Std.Usize) : Result Std.U64 := do
+  let i ← lift (UScalar.cast .U64 n)
+  ok (core.num.U64.wrapping_add seq i)
+
 /-- [ringmpsc_rs::window::read_window]:
-    Source: 'crates/ringmpsc/src/window.rs', lines 120:0-130:1 -/
+    Source: 'crates/ringmpsc/src/window.rs', lines 219:0-229:1 -/
 def window.read_window
   (head : Std.U64) (tail : Std.U64) (cap : Std.Usize) :
   Result (Option (Std.Usize × Std.Usize))
@@ -75,7 +112,7 @@ def window.read_window
     else ok (some (idx, room))
 
 /-- [ringmpsc_rs::window::consume_count]:
-    Source: 'crates/ringmpsc/src/window.rs', lines 138:0-144:1 -/
+    Source: 'crates/ringmpsc/src/window.rs', lines 237:0-243:1 -/
 def window.consume_count
   (avail : Std.Usize) (max : Std.Usize) : Result Std.Usize := do
   if avail < max

@@ -67,7 +67,7 @@ impl<'a> ConsumedHead<'a> {
     /// Records that the item at the current position has left the ring.
     #[inline]
     pub(crate) fn advance(&mut self) {
-        self.pos = self.pos.wrapping_add(1);
+        self.pos = crate::window::advance_seq(self.pos, 1);
     }
 
     /// One past the last slot whose item has left the ring.
@@ -87,7 +87,7 @@ impl Drop for ConsumedHead<'_> {
         self.shadow.with_mut(|p| unsafe { *p = pos });
         self.head.store(pos, Ordering::Release);
         if let Some(metrics) = self.metrics {
-            let moved = self.pos.wrapping_sub(self.start);
+            let moved = crate::window::occupancy(self.pos, self.start) as u64;
             if moved > 0 {
                 metrics.add_messages_received(moved);
                 metrics.add_batches_received(1);
@@ -620,25 +620,24 @@ impl<T, A: BufferAllocator> Ring<T, A> {
     /// The body of `reserve_shared` (`partial = false`: all `n` slots or
     /// `None`) and `reserve_up_to_shared` (`partial = true`: up to `n`).
     ///
-    /// Either way the reservation never asks for more than `free_space`
-    /// reports, against the cached head or the refreshed one, which is what
-    /// `make_reservation`'s safety argument needs.
+    /// `window::reserve_window` makes the whole decision, by the cached head
+    /// and then, if that doesn't show enough space, by a fresh one. This
+    /// function only supplies the two views.
     ///
     /// # Safety
     ///
     /// Same obligation as [`Ring::reserve_shared`].
-    #[allow(clippy::cast_possible_truncation)]
     #[inline]
     unsafe fn reserve_impl(&self, n: usize, partial: bool) -> Option<Reservation<'_, T, A>> {
+        let cap = self.capacity();
+        let want = crate::window::request_len(n, partial, cap);
         // A closed ring accepts no new writes, as `StackRing::reserve` already
         // does (#45). Relaxed is enough: this only decides whether to write,
         // and no data the closer wrote is read here. A `close()` that races
         // with this call may or may not be seen, as for any concurrent close.
-        if n == 0 || (!partial && n > self.capacity()) || self.closed.load(Ordering::Relaxed) {
+        if want == 0 || self.closed.load(Ordering::Relaxed) {
             return None;
         }
-        // A partial reservation never needs more than the whole buffer.
-        let n = if n > self.capacity() { self.capacity() } else { n };
 
         // SAFETY: the caller is the producer (this function's
         // contract, INV-SW-01): it alone reads and writes its copy of
@@ -649,17 +648,18 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         // SAFETY: cached_head is only written by the producer (this code path)
         // (INV-SW-01). No other thread writes to it, so this unsynchronized read is safe.
         let cached_head = self.producer_local.cached_head.with(|p| unsafe { *p });
-        // INV-SEQ-04: the premise that makes a stale cached_head safe to use
-        // [lean: free_space_stale_conservative].
-        crate::invariants::debug_assert_cached_head_bound!(tail, cached_head, self.capacity());
+        // INV-SEQ-04: the premises that make a stale cached_head safe to use
+        // [lean: reserve_window_disjoint].
+        crate::invariants::debug_assert_cached_head_bound!(tail, cached_head, cap);
         crate::invariants::debug_assert_cached_head_lags!(cached_head, self.head.load(Ordering::Relaxed));
-        let space = crate::window::free_space(tail, cached_head, self.capacity());
-
-        if space >= n {
+        // Not `partial` here: if the cached head can't cover all of `want`,
+        // refresh it before settling for less.
+        if let Some((idx, len)) = crate::window::reserve_window(tail, cached_head, want, false, cap) {
             // SAFETY: the caller is the producer, with no reservation
-            // outstanding (this function's contract, INV-SW-01), and
-            // `n <= space` slots are free (INV-SEQ-01, INV-SEQ-04).
-            return Some(unsafe { self.make_reservation(tail, n) });
+            // outstanding (this function's contract, INV-SW-01), and the
+            // window is `reserve_window`'s for `tail` and `cached_head`,
+            // whose premises are INV-SEQ-04.
+            return Some(unsafe { self.make_reservation(idx, len) });
         }
 
         // Slow path: refresh cache
@@ -668,17 +668,11 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         // (INV-SW-01). The Acquire load above synchronizes with the consumer's Release store.
         self.producer_local.cached_head.with_mut(|p| unsafe { *p = head });
 
-        let space = crate::window::free_space(tail, head, self.capacity());
-        let take = if space >= n {
-            n
-        } else if partial && space > 0 {
-            space
-        } else {
-            return None;
-        };
+        let (idx, len) = crate::window::reserve_window(tail, head, want, partial, cap)?;
 
-        // SAFETY: as above, with `take <= space`.
-        Some(unsafe { self.make_reservation(tail, take) })
+        // SAFETY: as above, for the refreshed head: `head ≤ tail` (INV-ORD-03)
+        // and `tail - head ≤ capacity` (INV-SEQ-01).
+        Some(unsafe { self.make_reservation(idx, len) })
     }
 
     /// Reserve with adaptive backoff. Spins, yields, then gives up.
@@ -718,31 +712,32 @@ impl<T, A: BufferAllocator> Ring<T, A> {
     /// # Safety
     ///
     /// Only the ring's producer may call this, with no reservation
-    /// outstanding (INV-SW-01), and `n` slots must be free from `tail` on
-    /// (INV-SEQ-01).
-    unsafe fn make_reservation(&self, tail: u64, n: usize) -> Reservation<'_, T, A> {
-        let (idx, contiguous) = crate::window::write_window(tail, n, self.capacity());
-        self.slots.touch(idx, contiguous);
+    /// outstanding (INV-SW-01). `(idx, len)` must come from
+    /// `window::reserve_window` for the current `tail` and a view of `head`
+    /// with `view ≤ head` and `tail - view ≤ capacity` (INV-SEQ-01,
+    /// INV-SEQ-04).
+    unsafe fn make_reservation(&self, idx: usize, len: usize) -> Reservation<'_, T, A> {
+        self.slots.touch(idx, len);
 
         // SAFETY: Buffer access is safe because:
-        // 1. [idx, idx+contiguous) is within the buffer and disjoint from the
+        // 1. [idx, idx+len) is within the buffer and disjoint from the
         //    consumer's [head, tail) (INV-MEM-02, INV-SEQ-01, and INV-ORD-03 with
-        //    INV-SEQ-03 for `head ≤ tail` without wrap). `reserve_impl` never
-        //    asks for more than `free_space` against the cached or refreshed
-        //    head. The cached one is conservative because
-        //    `cached_head ≤ head` and `tail - cached_head ≤ capacity` (INV-SEQ-04).
-        //    [lean: write_window_spec, reservation_disjoint, free_space_stale_conservative]
+        //    INV-SEQ-03 for `head ≤ tail` without wrap), whether the window
+        //    was decided by the refreshed head or by the cached one, which may
+        //    lag: `cached_head ≤ head` and `tail - cached_head ≤ capacity`
+        //    (INV-SEQ-04).
+        //    [lean: reserve_window_spec, reserve_window_disjoint]
         // 2. These slots are not being read by consumer (they're beyond current tail)
-        // 3. Only the producer writes to slots between tail and tail+n
+        // 3. Only the producer writes to slots between tail and tail+len
         // 4. The Reservation's commit() will publish via Release store to tail
         // 5. The caller is the producer with no reservation outstanding
-        //    (`reserve_impl`'s contract, INV-SW-01).
+        //    (this function's contract, INV-SW-01).
         //
         // The pointer is passed on raw: a `&mut` slice held by the reservation
         // would still be live when a commit publishes the slots (INV-RES-04).
         unsafe {
             let slots = NonNull::new_unchecked(self.slot(idx));
-            Reservation::new(slots, contiguous, self)
+            Reservation::new(slots, len, self)
         }
     }
 
@@ -762,11 +757,12 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         // SAFETY: the caller is the producer (this function's contract,
         // INV-SW-01): it alone reads and writes its copy of tail (INV-SEQ-05).
         let tail = unsafe { self.producer_tail() };
-        let new_tail = tail.wrapping_add(n as u64);
+        let new_tail = crate::window::advance_seq(tail, n);
         let head = self.head.load(Ordering::Relaxed);
 
-        // INV-SEQ-01: Bounded Count - items in ring never exceed capacity
-        debug_assert_bounded_count!(new_tail.wrapping_sub(head) as usize, self.capacity());
+        // INV-SEQ-01: Bounded Count - items in ring never exceed capacity.
+        // Proved for `n` up to the open reservation's length [lean: commit_bound].
+        debug_assert_bounded_count!(crate::window::occupancy(new_tail, head), self.capacity());
 
         // INV-SEQ-02: Monotonic Progress - tail only increases
         debug_assert_monotonic!("tail", tail, new_tail);
@@ -901,7 +897,7 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         // enough: tail only grows, so a stale value only makes this stricter,
         // and advance never reads the slots it moves past.
         assert_head_not_past_tail!(head, n, tail);
-        let new_head = head.wrapping_add(n as u64);
+        let new_head = crate::window::advance_seq(head, n);
 
         // INV-SEQ-02: Monotonic Progress - head only increases
         debug_assert_monotonic!("head", head, new_head);
@@ -1182,11 +1178,11 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         }
 
         let to_consume = crate::window::consume_count(avail, max_items);
-        let end = head.wrapping_add(to_consume as u64);
+        let end = crate::window::advance_seq(head, to_consume);
         // SAFETY: the caller upholds consumer exclusivity, and `[head, end)`
-        // lies in `[head, tail)`, which the producer published: the Acquire
-        // load of `tail` above synchronizes with its Release store
-        // (INV-INIT-01).
+        // lies in `[head, tail)` [lean: consume_end_le_tail], which the producer
+        // published: the Acquire load of `tail` above synchronizes with its
+        // Release store (INV-INIT-01).
         unsafe { self.drain_shared(head, end, |item| handler(&item)) };
         to_consume
     }
@@ -1234,11 +1230,11 @@ impl<T, A: BufferAllocator> Ring<T, A> {
         }
 
         let to_consume = crate::window::consume_count(avail, max_items);
-        let end = head.wrapping_add(to_consume as u64);
+        let end = crate::window::advance_seq(head, to_consume);
         // SAFETY: the caller upholds consumer exclusivity, and `[head, end)`
-        // lies in `[head, tail)`, which the producer published: the Acquire
-        // load of `tail` above synchronizes with its Release store
-        // (INV-INIT-01).
+        // lies in `[head, tail)` [lean: consume_end_le_tail], which the producer
+        // published: the Acquire load of `tail` above synchronizes with its
+        // Release store (INV-INIT-01).
         unsafe { self.drain_shared(head, end, &mut handler) };
         to_consume
     }
@@ -1399,7 +1395,7 @@ impl<T, A: BufferAllocator> Drop for Ring<T, A> {
             let mask = self.mask();
 
             for i in 0..count {
-                let idx = crate::window::slot_index(head.wrapping_add(i as u64), mask);
+                let idx = crate::window::slot_index(crate::window::advance_seq(head, i), mask);
                 // Safety: idx bounded by mask (INV-MEM-02) [lean: slot_index_spec]; slot in
                 // [head, tail) is initialized (INV-INIT-01, INV-DROP-01).
                 // We hold `&mut self`, so there is no concurrent access, but we still
