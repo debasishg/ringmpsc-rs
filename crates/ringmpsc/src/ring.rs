@@ -627,7 +627,6 @@ impl<T, A: BufferAllocator> Ring<T, A> {
     /// # Safety
     ///
     /// Same obligation as [`Ring::reserve_shared`].
-    #[allow(clippy::cast_possible_truncation)]
     #[inline]
     unsafe fn reserve_impl(&self, n: usize, partial: bool) -> Option<Reservation<'_, T, A>> {
         let cap = self.capacity();

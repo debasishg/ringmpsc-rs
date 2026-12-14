@@ -12,7 +12,8 @@
 #   5. Fails if a `[lean: thm]` citation in src/ names no theorem in RingLean/,
 #      or isn't closed on its line.
 #   6. Fails if ring.rs or stack_ring.rs does wrapping arithmetic on sequence
-#      numbers itself instead of calling window.rs.
+#      numbers itself instead of calling window.rs. The runtime checks in
+#      invariants.rs are exempt; they are tested, not proved (see below).
 #
 # Needs the Aeneas release pinned in lakefile.toml, unpacked at $AENEAS_DIR
 # (default ~/tools/aeneas; it bundles `aeneas`, `charon` and `charon-driver`),
@@ -147,6 +148,13 @@ echo "==> index arithmetic"
 # compiler enforces that for the reserve decision; this catches the rest, as
 # long as it is written with `wrapping_add` or `wrapping_sub`. A plain `tail + n`
 # gets past it. Comment lines are skipped.
+#
+# invariants.rs is not scanned. Its macros check the invariants that window.rs
+# assumes, so they can't call window.rs, whose results are only exact when those
+# invariants hold. `assert_head_not_past_tail!`, the release-mode guard in
+# `advance`, does its own `u64` subtraction for that reason. No index it computes
+# reaches `unsafe` code, and the `should_panic` tests in miri_tests.rs and
+# stack_ring_tests.rs, not Lean, cover it.
 if raw="$(cd "$crate_dir/src" && grep -nE 'wrapping_(add|sub)' ring.rs stack_ring.rs \
     | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//')"; then
     echo "error: index arithmetic outside window.rs; use window::advance_seq or window::occupancy:"

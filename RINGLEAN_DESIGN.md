@@ -227,11 +227,17 @@ pub(crate) const fn write_window(tail: u64, n: usize, cap: usize) -> (usize, usi
 }
 ```
 
-`Ring` and `StackRing` called it and passed the result to the `unsafe` block, which was unchanged (since #65 they call `reserve_window`, which calls `write_window`):
+Until #65, `Ring` and `StackRing` called it themselves and passed the result to the `unsafe` block, which was unchanged:
 
 ```rust
 let (idx, contiguous) = crate::window::write_window(tail, n, self.capacity());
 let slice = unsafe { std::slice::from_raw_parts_mut(self.slot(idx), contiguous) };
+```
+
+Since #65, `write_window` is private to `window.rs`. The rings call `reserve_window`, which decides how many slots to reserve and calls `write_window` for the window, and pass its result to `make_reservation`:
+
+```rust
+let (idx, len) = crate::window::reserve_window(tail, head, want, partial, cap)?;
 ```
 
 The refactor removes no `unsafe`. It changes how that `unsafe` is justified: the numbers passed into it now come from a proved function. Because the ring runs the same function that is proved, the proof is about production code.

@@ -40,6 +40,10 @@ macro_rules! debug_assert_bounded_count {
 /// `hview` premise of the Lean theorem `reserve_window_disjoint`, and
 /// `commit_bound` proves that a commit keeps it.
 ///
+/// Like `assert_head_not_past_tail!`, it does its own `u64` subtraction:
+/// it checks a premise of the Lean theorems, so it can't use the functions
+/// they prove.
+///
 /// Used in: the `reserve` fast path of `Ring` and `StackRing`
 macro_rules! debug_assert_cached_head_bound {
     ($tail:expr, $cached_head:expr, $capacity:expr) => {
@@ -121,6 +125,14 @@ macro_rules! debug_assert_shadow_matches {
 /// slots (#14). The check compares `n` with the available count rather than
 /// `head + n` with `tail`, so an `n` large enough to wrap `head + n` around,
 /// which would move head *backwards* and re-read consumed slots, fails too.
+///
+/// It computes `tail - head` as `u64` itself rather than calling
+/// `window::occupancy`. That function assumes INV-SEQ-01, the invariant this
+/// check is here to catch broken, and casts to `usize`, which on a 32-bit
+/// target could turn a wrapped-around count into a small one that passes.
+/// The Lean proofs don't cover this check; `lean/scripts/check.sh` does not
+/// scan this file. The `should_panic` tests in `miri_tests.rs` and
+/// `stack_ring_tests.rs` do.
 ///
 /// Used in: `advance()` before updating head
 macro_rules! assert_head_not_past_tail {

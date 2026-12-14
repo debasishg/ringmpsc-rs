@@ -61,7 +61,7 @@ It doesn't replace any of the other tools:
 | The protocol across two threads | Verus, Quint, Quint trace replay | Lean *assumes* `head ≤ tail ≤ head + capacity` and that caches never lead. It proves each thread's arithmetic given those facts. |
 | Memory orderings (`Relaxed`/`Acquire`/`Release`) | loom, Miri | Lean has no model of the C++/Rust memory model. |
 | Liveness (every item is eventually consumed) | Quint | Phase 0 proves properties of individual functions, not progress over time. |
-| The `unsafe` code that uses the arithmetic | review, Miri | Lean proves `write_window` returns a correct window, not that `make_reservation` passes it correctly to `from_raw_parts_mut`. The `// Safety:` comments *cite* the theorems; Phase 1 would *prove* the `unsafe` code itself. |
+| The `unsafe` code that uses the arithmetic | review, Miri | Lean proves `reserve_window` returns a correct window, not that `reserve_impl` passes it correctly to `make_reservation`, and on to `from_raw_parts_mut`. The `// Safety:` comments *cite* the theorems; Phase 1 would *prove* the `unsafe` code itself. |
 | `u64` sequence wrap-around | INV-SEQ-03 (an assumption) | The proofs assume sequence numbers never wrap. At 10⁹ messages per second, a `u64` takes about 584 years to wrap. |
 
 ## Is it worth it?
