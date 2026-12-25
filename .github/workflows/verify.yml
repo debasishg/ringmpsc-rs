@@ -21,6 +21,9 @@ env:
   MIRI_TOOLCHAIN: nightly-2026-09-17
   # CLAUDE.md needs Quint >= 0.32.0; pinned so a new release cannot fail CI.
   QUINT_VERSION: 0.34.0
+  # The Rust evaluator that Quint version uses (QUINT_EVALUATOR_VERSION in its
+  # dist/src/rust/binaryManager.js).
+  QUINT_EVALUATOR_VERSION: v0.8.0
 
 jobs:
   loom:
@@ -146,12 +149,22 @@ jobs:
         working-directory: crates/ringmpsc/tla
         run: quint verify ChannelMPSCLiveness.qnt --main=ChannelMPSCLiveness --temporal=committedItemsConsumed --backend=tlc
 
-      # `quint run` downloads its Rust evaluator into ~/.quint on first use.
-      # The model-based tests start several `quint run`s at once, and on a
-      # fresh runner they race on that download (EEXIST), so install it first.
+      # `quint run` downloads its Rust evaluator on first use, through GitHub's
+      # API without a token, which runners' shared addresses push over the
+      # rate limit. The model-based tests also start several `quint run`s at
+      # once, which race on that download (EEXIST). Installed here with the
+      # job's token, where Quint looks for it, Quint downloads nothing.
       - name: Install Quint's evaluator
-        working-directory: crates/ringmpsc/tla
-        run: quint run RingSPSC.qnt --main=RingSPSC --max-samples=1 --out-itf="$RUNNER_TEMP/warmup.itf.json"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          dir="$HOME/.quint/rust-evaluator-$QUINT_EVALUATOR_VERSION"
+          if [ ! -x "$dir/quint_evaluator" ]; then
+            mkdir -p "$dir"
+            gh release download "evaluator/$QUINT_EVALUATOR_VERSION" -R quint-co/quint \
+              -p 'quint_evaluator-x86_64-unknown-linux-gnu.tar.gz' -O - | tar xz -C "$dir"
+          fi
+          "$dir/quint_evaluator" --help > /dev/null
 
       # Replays traces Quint generates from RingSPSC.qnt against the real ring.
       - name: model-based tests
