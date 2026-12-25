@@ -1,7 +1,7 @@
 //! NUMA-aware ring buffer memory allocation.
 //!
 //! The [`NumaAllocator`] binds ring buffer backing memory to specific NUMA
-//! nodes on Linux via `libc::mbind`. On non-Linux platforms, it falls back
+//! nodes on Linux via the `mbind` system call. On non-Linux platforms, it falls back
 //! to the default [`HeapAllocator`](super::HeapAllocator).
 //!
 //! # Policies
@@ -82,11 +82,11 @@ pub struct NumaAllocator {
     #[allow(dead_code)] // used in platform::BufferAllocator impl
     policy: NumaPolicy,
     info: NumaInfo,
-    /// Shared counter for RoundRobin policy. Clones share the same counter
+    /// Shared counter for `RoundRobin` policy. Clones share the same counter
     /// so sequential `allocate()` calls distribute across nodes.
     #[allow(dead_code)] // used in platform::BufferAllocator impl
     rr_counter: Arc<AtomicU16>,
-    /// Whether to use huge pages (MAP_HUGETLB) for TLB optimization.
+    /// Whether to use huge pages (`MAP_HUGETLB`) for TLB optimization.
     pub huge_pages: bool,
 }
 
@@ -104,8 +104,15 @@ impl NumaAllocator {
 
     /// Create a new NUMA allocator with huge page support enabled.
     ///
-    /// Adds `MAP_HUGETLB` to `mmap` flags on Linux for 2 MiB pages,
-    /// reducing TLB misses on large ring buffers.
+    /// Adds `MAP_HUGETLB` to `mmap` flags on Linux, reducing TLB misses on
+    /// large ring buffers. Buffers use the system's default huge page size
+    /// (`Hugepagesize` in `/proc/meminfo`, usually 2 MiB), and each takes at
+    /// least one whole huge page.
+    ///
+    /// # Panics
+    ///
+    /// `allocate` panics if no huge pages are free: reserve them first with
+    /// `/proc/sys/vm/nr_hugepages`.
     #[must_use]
     pub fn with_huge_pages(policy: NumaPolicy) -> Self {
         Self {
@@ -169,33 +176,53 @@ mod platform {
         mmap_len: usize,
     }
 
-    // Safety: NumaBuffer owns its mmap allocation exclusively.
-    // No other references exist to this memory region.
+    // Safety: NumaBuffer owns its mapping exclusively and frees it only in
+    // Drop (INV-MEM-04, INV-NUMA-04); no other references to it exist, so
+    // moving it to another thread is sound when T is Send.
     unsafe impl<T: Send> Send for NumaBuffer<T> {}
 
     impl<T> Deref for NumaBuffer<T> {
         type Target = [MaybeUninit<T>];
 
         fn deref(&self) -> &[MaybeUninit<T>] {
-            // Safety: ptr is valid for len elements for the lifetime of the mmap.
+            // Safety: ptr is valid for len elements until Drop, because the
+            // mapping covers them (INV-NUMA-04) or they are zero bytes
+            // (INV-MEM-04).
             unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
         }
     }
 
     impl<T> DerefMut for NumaBuffer<T> {
         fn deref_mut(&mut self) -> &mut [MaybeUninit<T>] {
-            // Safety: ptr is valid for len elements and we have &mut self.
+            // Safety: ptr is valid for len elements until Drop (INV-NUMA-04,
+            // INV-MEM-04), and &mut self makes this the only borrow.
             unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
         }
     }
 
     impl<T> Drop for NumaBuffer<T> {
         fn drop(&mut self) {
-            // Safety: mmap_ptr and mmap_len were set by a successful mmap call.
-            unsafe {
-                libc::munmap(self.mmap_ptr, self.mmap_len);
+            if self.mmap_len == 0 {
+                return; // zero bytes: nothing was mapped
             }
+            // Safety: mmap_ptr and mmap_len are the region a successful mmap
+            // returned, and mmap_len is a multiple of the size of page it was
+            // mapped with (INV-NUMA-04), so munmap releases all of it.
+            let ret = unsafe { libc::munmap(self.mmap_ptr, self.mmap_len) };
+            crate::invariants::debug_assert_numa_unmapped!(ret, self.mmap_len);
         }
+    }
+
+    /// The system's default huge page size in bytes: the size `MAP_HUGETLB`
+    /// maps when no size flag is given. `None` if the kernel doesn't report one.
+    fn huge_page_size() -> Option<usize> {
+        static SIZE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        *SIZE.get_or_init(|| {
+            std::fs::read_to_string("/proc/meminfo")
+                .ok()
+                .as_deref()
+                .and_then(super::parse_huge_page_size)
+        })
     }
 
     /// Build a nodemask bitmask for `mbind`. Node `n` is bit `n`.
@@ -223,9 +250,30 @@ mod platform {
             .checked_mul(capacity)
             .expect("capacity overflow");
 
-        // Round up to page size for mmap.
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
-        let mmap_len = (total_bytes + page_size - 1) & !(page_size - 1);
+        if total_bytes == 0 {
+            // A zero-sized T or zero capacity: mmap rejects length 0, and no
+            // memory is needed. A dangling pointer is aligned and valid for
+            // zero-byte accesses; mmap_len = 0 tells Drop not to unmap.
+            return NumaBuffer {
+                ptr: std::ptr::NonNull::<MaybeUninit<T>>::dangling().as_ptr(),
+                len: capacity,
+                mmap_ptr: std::ptr::null_mut(),
+                mmap_len: 0,
+            };
+        }
+
+        // The mapping length must be a multiple of the size of page mapped
+        // (INV-NUMA-04): for MAP_HUGETLB, munmap rejects any other length
+        // with EINVAL and the mapping would leak (#59).
+        let page_size = if huge_pages {
+            huge_page_size().expect("huge pages requested, but /proc/meminfo has no Hugepagesize")
+        } else {
+            // Safety: sysconf has no preconditions; it gives the base page
+            // size the mapping length is rounded to (INV-NUMA-04).
+            unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
+        };
+        let mmap_len = super::round_up_to_page(total_bytes, page_size).expect("capacity overflow");
+        crate::invariants::debug_assert_numa_mapping_len!(mmap_len, page_size, total_bytes);
         // Also ensure alignment is sufficient for T.
         assert!(
             page_size >= align,
@@ -239,8 +287,9 @@ mod platform {
             flags |= libc::MAP_HUGETLB;
         }
 
-        // Safety: mmap with MAP_ANONYMOUS returns zeroed pages.
-        // We request mmap_len bytes, which is >= total_bytes.
+        // Safety: an anonymous mapping of mmap_len > 0 bytes with no address
+        // hint has no preconditions; the result is checked below. mmap_len is
+        // whole pages of the size mapped and covers the buffer (INV-NUMA-04).
         let mmap_ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -261,16 +310,19 @@ mod platform {
         // Bind memory to the target NUMA node.
         let (nodemask, maxnode) = build_nodemask(node);
 
-        // Safety: mmap_ptr is valid, nodemask is correctly sized.
+        // glibc has no mbind (it is in libnuma), so call the system call.
+        // Safety: mmap_ptr..mmap_len is the mapping just made, and nodemask
+        // holds the maxnode bits mbind reads (INV-NUMA-01).
         // MPOL_BIND = 2 (bind pages to the specified node set).
         let ret = unsafe {
-            libc::mbind(
+            libc::syscall(
+                libc::SYS_mbind,
                 mmap_ptr,
-                mmap_len,
-                2, // MPOL_BIND
+                mmap_len as libc::c_ulong,
+                2 as libc::c_ulong, // MPOL_BIND
                 nodemask.as_ptr(),
-                maxnode as libc::c_ulong,
-                0, // flags
+                maxnode,
+                0 as libc::c_ulong, // flags
             )
         };
 
@@ -289,7 +341,7 @@ mod platform {
             }
         }
 
-        let ptr = mmap_ptr as *mut MaybeUninit<T>;
+        let ptr = mmap_ptr.cast::<MaybeUninit<T>>();
 
         NumaBuffer {
             ptr,
@@ -318,7 +370,9 @@ mod platform {
     }
 
     pub(super) fn current_numa_node_linux() -> u16 {
-        // Safety: sched_getcpu is always safe to call.
+        // Safety: sched_getcpu has no preconditions; it only reads the CPU
+        // the thread runs on, which selects the node for ProducerLocal
+        // (INV-NUMA-01).
         let cpu = unsafe { libc::sched_getcpu() };
         if cpu < 0 {
             return 0;
@@ -342,11 +396,13 @@ mod platform {
 
         // Fallback: use get_mempolicy
         let mut node: libc::c_int = 0;
-        // Safety: get_mempolicy with NULL nodemask queries current thread policy.
+        // Safety: `node` is a live local the kernel writes one c_int to, and a
+        // null nodemask with maxnode 0 makes it read and write nothing else.
+        // The result selects the node for ProducerLocal (INV-NUMA-01).
         let ret = unsafe {
             libc::syscall(
                 libc::SYS_get_mempolicy,
-                &mut node as *mut libc::c_int,
+                &raw mut node,
                 std::ptr::null_mut::<libc::c_ulong>(),
                 0 as libc::c_ulong,
                 std::ptr::null_mut::<libc::c_void>(),
@@ -411,6 +467,29 @@ mod platform {
 // Platform-agnostic helpers
 // =============================================================================
 
+/// Rounds `len` up to a multiple of `page`, a power of two. `None` on overflow.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn round_up_to_page(len: usize, page: usize) -> Option<usize> {
+    debug_assert!(page.is_power_of_two(), "page size {page} is not a power of two");
+    len.checked_add(page - 1).map(|n| n & !(page - 1))
+}
+
+/// Reads the default huge page size, in bytes, from the text of
+/// `/proc/meminfo` (`Hugepagesize:       2048 kB`). `None` if the line is
+/// missing or the size isn't a power of two.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_huge_page_size(meminfo: &str) -> Option<usize> {
+    let mut fields = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("Hugepagesize:"))?
+        .split_whitespace();
+    let kib: usize = fields.next()?.parse().ok()?;
+    if fields.next()? != "kB" {
+        return None;
+    }
+    kib.checked_mul(1024).filter(|size| size.is_power_of_two())
+}
+
 fn detect_num_nodes() -> u16 {
     #[cfg(target_os = "linux")]
     {
@@ -431,5 +510,39 @@ fn current_numa_node() -> u16 {
     #[cfg(not(target_os = "linux"))]
     {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_huge_page_size, round_up_to_page};
+
+    #[test]
+    fn round_up_to_page_rounds_to_the_next_multiple() {
+        assert_eq!(round_up_to_page(1, 4096), Some(4096));
+        assert_eq!(round_up_to_page(4096, 4096), Some(4096));
+        assert_eq!(round_up_to_page(4097, 4096), Some(8192));
+        // #59: a 512 KiB buffer in 2 MiB huge pages takes one whole page.
+        assert_eq!(round_up_to_page(512 << 10, 2 << 20), Some(2 << 20));
+        assert_eq!(round_up_to_page(usize::MAX - 10, 4096), None);
+    }
+
+    #[test]
+    fn parse_huge_page_size_reads_the_default_size() {
+        let meminfo = "MemTotal:        8040056 kB\n\
+                       HugePages_Total:      64\n\
+                       Hugepagesize:       2048 kB\n\
+                       Hugetlb:          131072 kB\n";
+        assert_eq!(parse_huge_page_size(meminfo), Some(2 << 20));
+        assert_eq!(parse_huge_page_size("Hugepagesize:  524288 kB\n"), Some(512 << 20));
+    }
+
+    #[test]
+    fn parse_huge_page_size_rejects_missing_or_odd_values() {
+        assert_eq!(parse_huge_page_size("MemTotal: 8040056 kB\n"), None);
+        assert_eq!(parse_huge_page_size("Hugepagesize: 2048\n"), None);
+        assert_eq!(parse_huge_page_size("Hugepagesize: 2048 MB\n"), None);
+        assert_eq!(parse_huge_page_size("Hugepagesize: 3000 kB\n"), None);
+        assert_eq!(parse_huge_page_size("Hugepagesize: 0 kB\n"), None);
     }
 }

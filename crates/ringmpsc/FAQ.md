@@ -160,7 +160,7 @@ Three policies are available:
 | `RoundRobin` | Cycle across all detected nodes | Spreading memory pressure evenly |
 | `ProducerLocal` | Allocate on the calling thread's node | Per-producer placement when constructing rings from producer threads |
 
-> **Platform note**: NUMA binding via `libc::mbind` is Linux-only. On macOS and Windows, `NumaAllocator` transparently falls back to heap allocation. See FAQ #10 and CUSTOM_ALLOCATORS.md for details.
+> **Platform note**: NUMA binding via the `mbind` system call is Linux-only. On macOS and Windows, `NumaAllocator` transparently falls back to heap allocation. See FAQ #10 and CUSTOM_ALLOCATORS.md for details.
 
 > **Spec reference:** INV-NUMA-01, INV-NUMA-02, INV-NUMA-03 in [spec.md](spec.md)
 
@@ -195,7 +195,7 @@ This is a conscious design trade-off: `Channel` values simplicity and a single-a
 
 ## 12. What are huge pages and when should I enable them?
 
-`NumaAllocator::with_huge_pages(policy)` adds `MAP_HUGETLB` to the `mmap` flags on Linux, requesting **2 MiB pages** instead of the default 4 KiB pages. This reduces TLB (Translation Lookaside Buffer) misses when traversing large ring buffers.
+`NumaAllocator::with_huge_pages(policy)` adds `MAP_HUGETLB` to the `mmap` flags on Linux, requesting pages of the system's default huge page size (`Hugepagesize` in `/proc/meminfo`, usually **2 MiB**) instead of the default 4 KiB pages. Each ring buffer takes at least one whole huge page. This reduces TLB (Translation Lookaside Buffer) misses when traversing large ring buffers.
 
 Enable huge pages when:
 
@@ -203,4 +203,4 @@ Enable huge pages when:
 - The system has huge pages reserved (`/proc/sys/vm/nr_hugepages > 0`).
 - `perf stat` shows significant `dTLB-load-misses` or `dTLB-store-misses`.
 
-If huge pages are not available, the `mmap` call fails and the allocator falls back to regular pages automatically. There is no crash or error — just standard 4 KiB pages.
+Reserve huge pages before creating the rings. If none are free, the `mmap` call fails and `allocate` panics: there is no fallback to regular pages.

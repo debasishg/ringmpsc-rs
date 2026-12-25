@@ -180,7 +180,7 @@ let channel = Channel::<u64, NumaAllocator>::new_numa(
     NumaPolicy::RoundRobin,
 );
 
-// Enable 2 MiB huge pages for large rings
+// Enable huge pages (the default size, usually 2 MiB) for large rings
 let channel = Channel::<u64, NumaAllocator>::new_in(
     Config::default(),
     NumaAllocator::with_huge_pages(NumaPolicy::Fixed(0)),

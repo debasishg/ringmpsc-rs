@@ -130,7 +130,7 @@ Three policies are available:
 | `RoundRobin` | Cycle across nodes | Spreads memory pressure evenly |
 | `ProducerLocal` | Allocate on the calling thread's node | Writer-local: all writes are local |
 
-Huge page support (`MAP_HUGETLB`, 2 MiB pages) is available via `NumaAllocator::with_huge_pages()` to reduce TLB misses on large buffers.
+Huge page support (`MAP_HUGETLB`, the default huge page size, usually 2 MiB) is available via `NumaAllocator::with_huge_pages()` to reduce TLB misses on large buffers.
 
 ---
 
@@ -413,7 +413,7 @@ Since `ALIGN` is a const generic, the alignment math is **constant-folded by the
 On Linux, `NumaAllocator` uses `mmap(MAP_ANONYMOUS | MAP_PRIVATE)` + `mbind(MPOL_BIND)` instead of the standard allocator. This gives two benefits:
 
 1. **Page-level placement control.** `mbind` tells the kernel which NUMA node(s) should back the virtual pages, eliminating cross-socket latency.
-2. **Natural huge page eligibility.** `mmap` allocations at 2 MiB boundary with `MAP_HUGETLB` use hardware huge pages directly, reducing TLB misses.
+2. **Natural huge page eligibility.** With `MAP_HUGETLB`, `mmap` maps whole huge pages of the default size (usually 2 MiB), reducing TLB misses.
 
 The allocator detects NUMA topology at construction time by reading `/sys/devices/system/node/` and caches the node count for the lifetime of the allocator.
 
