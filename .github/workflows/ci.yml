@@ -45,15 +45,18 @@ jobs:
       - name: clippy ringmpsc with numa
         run: cargo clippy -p ringmpsc-rs --features numa --all-targets --release -- -D warnings
 
-      # Reserves huge pages so the huge-page leak test (#59, INV-NUMA-04) runs;
-      # RINGMPSC_REQUIRE_HUGEPAGES makes it fail rather than skip without them.
-      - name: test ringmpsc with numa
-        env:
-          RINGMPSC_REQUIRE_HUGEPAGES: "1"
+      # For the huge-page leak test (#59, INV-NUMA-04) in the two steps below.
+      # They set RINGMPSC_REQUIRE_HUGEPAGES, so it fails rather than skips
+      # without these pages.
+      - name: reserve huge pages
         run: |
           sudo sysctl -w vm.nr_hugepages=16
           grep -E 'HugePages_(Total|Free)|Hugepagesize' /proc/meminfo
-          cargo test -p ringmpsc-rs --features numa --release
+
+      - name: test ringmpsc with numa
+        env:
+          RINGMPSC_REQUIRE_HUGEPAGES: "1"
+        run: cargo test -p ringmpsc-rs --features numa --release
 
       # `--release` compiles `debug_assert!` out, so the INV-* checks in
       # invariants.rs would never run in CI. This keeps the optimized codegen

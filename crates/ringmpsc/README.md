@@ -250,7 +250,7 @@ cargo run -p ringmpsc-rs --release --features stack-ring --example stack_ring
 
 ### Future Optimizations
 
-- [x] **NUMA-aware ring allocation** - `NumaAllocator` binds ring buffer memory to NUMA nodes via `libc::mbind` on Linux with graceful fallback on other platforms. Supports `Fixed(node)`, `RoundRobin`, and `ProducerLocal` policies. See [numa-aware-allocation.md](numa-aware-allocation.md) for design details.
+- [x] **NUMA-aware ring allocation** - `NumaAllocator` binds ring buffer memory to NUMA nodes via the `mbind` system call on Linux with graceful fallback on other platforms. Supports `Fixed(node)`, `RoundRobin`, and `ProducerLocal` policies. See [numa-aware-allocation.md](numa-aware-allocation.md) for design details.
 - [x] **Custom allocator integration** - `BufferAllocator` trait allows custom allocators (arena, aligned, huge pages, etc.) without modifying core ring logic. Includes `AlignedAllocator<ALIGN>` and nightly `StdAllocator` bridge. See examples below.
 - [x] **Stack-allocated ring variant** - `StackRing<T, N>` and `StackChannel<T, N, P>` for latency-critical expert use. See [STACK_RING_IMPL.md](STACK_RING_IMPL.md) for design details.
 

@@ -1,7 +1,7 @@
 //! NUMA-aware ring buffer memory allocation.
 //!
 //! The [`NumaAllocator`] binds ring buffer backing memory to specific NUMA
-//! nodes on Linux via `libc::mbind`. On non-Linux platforms, it falls back
+//! nodes on Linux via the `mbind` system call. On non-Linux platforms, it falls back
 //! to the default [`HeapAllocator`](super::HeapAllocator).
 //!
 //! # Policies
@@ -176,22 +176,26 @@ mod platform {
         mmap_len: usize,
     }
 
-    // Safety: NumaBuffer owns its mmap allocation exclusively.
-    // No other references exist to this memory region.
+    // Safety: NumaBuffer owns its mapping exclusively and frees it only in
+    // Drop (INV-MEM-04, INV-NUMA-04); no other references to it exist, so
+    // moving it to another thread is sound when T is Send.
     unsafe impl<T: Send> Send for NumaBuffer<T> {}
 
     impl<T> Deref for NumaBuffer<T> {
         type Target = [MaybeUninit<T>];
 
         fn deref(&self) -> &[MaybeUninit<T>] {
-            // Safety: ptr is valid for len elements for the lifetime of the mmap.
+            // Safety: ptr is valid for len elements until Drop, because the
+            // mapping covers them (INV-NUMA-04) or they are zero bytes
+            // (INV-MEM-04).
             unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
         }
     }
 
     impl<T> DerefMut for NumaBuffer<T> {
         fn deref_mut(&mut self) -> &mut [MaybeUninit<T>] {
-            // Safety: ptr is valid for len elements and we have &mut self.
+            // Safety: ptr is valid for len elements until Drop (INV-NUMA-04,
+            // INV-MEM-04), and &mut self makes this the only borrow.
             unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
         }
     }
@@ -264,7 +268,8 @@ mod platform {
         let page_size = if huge_pages {
             huge_page_size().expect("huge pages requested, but /proc/meminfo has no Hugepagesize")
         } else {
-            // Safety: sysconf has no preconditions.
+            // Safety: sysconf has no preconditions; it gives the base page
+            // size the mapping length is rounded to (INV-NUMA-04).
             unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
         };
         let mmap_len = super::round_up_to_page(total_bytes, page_size).expect("capacity overflow");
@@ -283,7 +288,8 @@ mod platform {
         }
 
         // Safety: an anonymous mapping of mmap_len > 0 bytes with no address
-        // hint has no preconditions; the result is checked below.
+        // hint has no preconditions; the result is checked below. mmap_len is
+        // whole pages of the size mapped and covers the buffer (INV-NUMA-04).
         let mmap_ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -364,7 +370,9 @@ mod platform {
     }
 
     pub(super) fn current_numa_node_linux() -> u16 {
-        // Safety: sched_getcpu is always safe to call.
+        // Safety: sched_getcpu has no preconditions; it only reads the CPU
+        // the thread runs on, which selects the node for ProducerLocal
+        // (INV-NUMA-01).
         let cpu = unsafe { libc::sched_getcpu() };
         if cpu < 0 {
             return 0;
@@ -388,7 +396,9 @@ mod platform {
 
         // Fallback: use get_mempolicy
         let mut node: libc::c_int = 0;
-        // Safety: get_mempolicy with NULL nodemask queries current thread policy.
+        // Safety: `node` is a live local the kernel writes one c_int to, and a
+        // null nodemask with maxnode 0 makes it read and write nothing else.
+        // The result selects the node for ProducerLocal (INV-NUMA-01).
         let ret = unsafe {
             libc::syscall(
                 libc::SYS_get_mempolicy,

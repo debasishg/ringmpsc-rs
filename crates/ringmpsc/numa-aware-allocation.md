@@ -5,7 +5,7 @@
 
 ## Summary
 
-Add a `NumaAllocator` to ringmpsc that binds each ring buffer's backing memory to a specific NUMA node via `libc::mbind` on Linux, with graceful fallback to `HeapAllocator` on non-NUMA platforms (macOS, Windows). A `NumaPolicy` enum (`Fixed(node)`, `RoundRobin`, `ProducerLocal`) controls how nodes are assigned per-ring inside a `Channel`. The allocator plugs into the existing `BufferAllocator` trait — zero changes to the lock-free core.
+Add a `NumaAllocator` to ringmpsc that binds each ring buffer's backing memory to a specific NUMA node via the `mbind` system call on Linux, with graceful fallback to `HeapAllocator` on non-NUMA platforms (macOS, Windows). A `NumaPolicy` enum (`Fixed(node)`, `RoundRobin`, `ProducerLocal`) controls how nodes are assigned per-ring inside a `Channel`. The allocator plugs into the existing `BufferAllocator` trait — zero changes to the lock-free core.
 
 ## Background: Why NUMA Matters for Ring Decomposition
 
@@ -35,7 +35,7 @@ The existing `BufferAllocator` trait (`Ring<T, A>`, `Channel<T, A>`) is the perf
 
 **File**: `crates/ringmpsc/Cargo.toml`
 
-Add `libc` as an optional dependency. Gate all NUMA code behind `#[cfg(feature = "numa")]`. No external `libnuma` crate — use raw `libc::mmap` + `libc::mbind` syscalls to keep dependencies minimal.
+Add `libc` as an optional dependency. Gate all NUMA code behind `#[cfg(feature = "numa")]`. No external `libnuma` crate — use `libc::mmap` and the `mbind` system call (`libc::syscall(libc::SYS_mbind, ...)`: glibc has no `mbind` wrapper) to keep dependencies minimal.
 
 ```toml
 [features]
@@ -68,7 +68,7 @@ pub enum NumaPolicy {
 
 /// NUMA-aware ring buffer allocator.
 ///
-/// Binds ring buffer memory to specific NUMA nodes via `libc::mbind`
+/// Binds ring buffer memory to specific NUMA nodes via the `mbind` system call
 /// on Linux. Falls back to `HeapAllocator` on non-Linux platforms.
 pub struct NumaAllocator { ... }
 ```
@@ -94,7 +94,7 @@ The `allocate<T>()` method:
    - `RoundRobin` → `counter.fetch_add(1) % num_nodes`
    - `ProducerLocal` → `libc::sched_getcpu()` → `get_mempolicy()` for current node
 2. `libc::mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)`
-3. `libc::mbind(ptr, len, MPOL_BIND, nodemask, maxnode, 0)` to pin pages to node
+3. `libc::syscall(libc::SYS_mbind, ptr, len, MPOL_BIND, nodemask, maxnode, 0)` to pin pages to node
 4. Wrap in `NumaBuffer<T>`
 
 **Non-Linux path** (`cfg(not(target_os = "linux"))`):
@@ -243,7 +243,7 @@ On a Linux NUMA machine: verify `/proc/self/numa_maps` shows correct node bindin
 
 | Decision | Rationale |
 |----------|-----------|
-| **Cross-platform with fallback** | Linux uses `libc::mbind`; macOS/Windows fall back to `HeapAllocator`. Feature-gated behind `numa`. |
+| **Cross-platform with fallback** | Linux uses the `mbind` system call; macOS/Windows fall back to `HeapAllocator`. Feature-gated behind `numa`. |
 | **Policy-based API** | `NumaPolicy::{Fixed, RoundRobin, ProducerLocal}` covers all multi-socket topologies. |
 | **Raw `libc` FFI, no `libnuma` crate** | Avoids C library dependency; `mmap` + `mbind` are stable Linux syscalls. |
 | **No changes to lock-free core** | `BufferAllocator` trait absorbs all NUMA complexity. |
@@ -261,7 +261,7 @@ Since `Channel::new_in()` pre-allocates all rings eagerly on the calling thread,
 
 ### Huge Pages + NUMA
 
-Users wanting both 2MiB TLB optimization and NUMA binding can set `huge_pages: true` on `NumaAllocator`, which adds `MAP_HUGETLB` to the `mmap` flags. This is simpler than composing `AlignedAllocator` with `NumaAllocator`.
+Users wanting both huge-page TLB optimization (the default huge page size, usually 2 MiB) and NUMA binding can set `huge_pages: true` on `NumaAllocator`, which adds `MAP_HUGETLB` to the `mmap` flags. This is simpler than composing `AlignedAllocator` with `NumaAllocator`.
 
 ### CI Testing
 
