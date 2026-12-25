@@ -1,0 +1,151 @@
+# Concurrency and model checks on every push and pull request (#64): loom and
+# its mutation check, Miri under both aliasing models, and the Quint model
+# checks with the model-based tests. ci.yml runs clippy and the tests;
+# lean.yml the Lean proofs. All are required checks on main. Verus is not
+# run here (#26).
+name: verify
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Miri needs a nightly; pinned so a new nightly can't fail CI on its own.
+  # Keep in sync with .claude/CLAUDE.md and /verify-concurrency.
+  MIRI_TOOLCHAIN: nightly-2026-09-17
+  # CLAUDE.md needs Quint >= 0.32.0; pinned so a new release cannot fail CI.
+  QUINT_VERSION: 0.34.0
+
+jobs:
+  loom:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: loom
+
+      # Release, per CLAUDE.md: debug builds break the lock-free code.
+      - name: loom tests
+        run: cargo test -p ringmpsc-rs --features loom,stack-ring --test loom_tests --release
+
+      # Weakens each tail/head and closed-flag Release/Acquire to Relaxed, one
+      # at a time, and fails unless the loom test named for it catches it.
+      - name: loom mutation check
+        run: crates/ringmpsc/scripts/loom-mutation-check.sh
+
+  miri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - borrows: stacked
+            flags: ""
+          - borrows: tree
+            flags: -Zmiri-tree-borrows
+    name: miri (${{ matrix.borrows }} borrows)
+    env:
+      # Threads switch often enough for producer and consumer to overlap, and
+      # each threaded test runs with 16 seeds (in parallel). On an 8-core M1,
+      # 32 seeds took miri_overlap_test 196 s under Tree Borrows.
+      THREADED: -Zmiri-preemption-rate=0.1 -Zmiri-many-seeds=0..16
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Miri toolchain
+        run: |
+          rustup toolchain install "$MIRI_TOOLCHAIN" --profile minimal -c miri -c rust-src
+          cargo "+$MIRI_TOOLCHAIN" miri setup
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: miri-${{ matrix.borrows }}
+
+      - name: miri_tests
+        env:
+          MIRIFLAGS: ${{ matrix.flags }}
+        run: cargo "+$MIRI_TOOLCHAIN" miri test -p ringmpsc-rs --features stack-ring --test miri_tests
+
+      # Panics inside consume handlers: a double drop on unwind (INV-DROP-03)
+      # shows up as a double free.
+      - name: consume_panic_tests
+        env:
+          MIRIFLAGS: ${{ matrix.flags }}
+        run: cargo "+$MIRI_TOOLCHAIN" miri test -p ringmpsc-rs --features stack-ring --test consume_panic_tests
+
+      # Neither side may still borrow slots it has handed over (INV-RES-04).
+      - name: miri_overlap_test
+        run: MIRIFLAGS="${{ matrix.flags }} $THREADED" cargo "+$MIRI_TOOLCHAIN" miri test -p ringmpsc-rs --test miri_overlap_test
+
+      - name: miri_stack_overlap_test
+        run: MIRIFLAGS="${{ matrix.flags }} $THREADED" cargo "+$MIRI_TOOLCHAIN" miri test -p ringmpsc-rs --features stack-ring --test miri_stack_overlap_test
+
+      # Two threads racing for the one consumer (INV-CH-02).
+      - name: miri_double_consumer_test
+        run: MIRIFLAGS="${{ matrix.flags }} $THREADED" cargo "+$MIRI_TOOLCHAIN" miri test -p ringmpsc-rs --test miri_double_consumer_test
+
+  quint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: quint
+
+      # TLC, through Quint, needs JDK 21+.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Quint
+        run: npm install -g "@informalsystems/quint@$QUINT_VERSION"
+
+      # Quint downloads its Apalache/TLC bundle into ~/.quint on first use.
+      - name: Cache Quint's model checkers
+        uses: actions/cache@v4
+        with:
+          path: ~/.quint
+          key: quint-${{ env.QUINT_VERSION }}
+
+      - name: RingSPSC safety
+        working-directory: crates/ringmpsc/tla
+        run: quint verify RingSPSC.qnt --main=RingSPSC --invariant=safetyInvariant --backend=tlc
+
+      - name: RingSPSC liveness (eventuallyConsumed)
+        working-directory: crates/ringmpsc/tla
+        run: quint verify RingSPSCLiveness.qnt --main=RingSPSCLiveness --temporal=eventuallyConsumed --backend=tlc
+
+      - name: RingSPSC liveness (producerProgress)
+        working-directory: crates/ringmpsc/tla
+        run: quint verify RingSPSCLiveness.qnt --main=RingSPSCLiveness --temporal=producerProgress --backend=tlc
+
+      - name: ChannelMPSC safety
+        working-directory: crates/ringmpsc/tla
+        run: quint verify ChannelMPSC.qnt --main=ChannelMPSC --invariant=safetyInvariant --backend=tlc
+
+      - name: ChannelMPSC liveness (committedItemsConsumed)
+        working-directory: crates/ringmpsc/tla
+        run: quint verify ChannelMPSCLiveness.qnt --main=ChannelMPSCLiveness --temporal=committedItemsConsumed --backend=tlc
+
+      # Replays traces Quint generates from RingSPSC.qnt against the real ring.
+      - name: model-based tests
+        run: cargo test -p ringmpsc-rs --features quint-mbt --release

@@ -159,8 +159,18 @@ Every bug that reached code so far was UB that only Miri could *confirm*. But mo
 | Quint channel model | `quint verify crates/ringmpsc/tla/ChannelMPSC.qnt --main=ChannelMPSC --invariant=safetyInvariant --backend=tlc`; `quint verify crates/ringmpsc/tla/ChannelMPSCLiveness.qnt --main=ChannelMPSCLiveness --temporal=committedItemsConsumed --backend=tlc` |
 | Model-based testing | `cargo test -p ringmpsc-rs --test quint_mbt --features quint-mbt --release` |
 | proptest, stress, unit, doctests | `cargo test --workspace --release` |
-| Miri | `cargo +nightly miri test -p ringmpsc-rs --features stack-ring --test miri_tests` (also `miri_overlap_test`, `miri_double_consumer_test` and `miri_stack_overlap_test`, which need `MIRIFLAGS="-Zmiri-preemption-rate=0.1"`; for Tree Borrows add `-Zmiri-tree-borrows` to the same `MIRIFLAGS`) |
+| Miri | `cargo +nightly-2026-09-17 miri test -p ringmpsc-rs --features stack-ring --test miri_tests` (also `consume_panic_tests`, and `miri_overlap_test`, `miri_double_consumer_test` and `miri_stack_overlap_test`, which need `MIRIFLAGS="-Zmiri-preemption-rate=0.1"`; for Tree Borrows add `-Zmiri-tree-borrows` to the same `MIRIFLAGS`) |
 | loom | `cargo test -p ringmpsc-rs --features loom,stack-ring --test loom_tests --release` |
 | Verus | `cd verus/ringmpsc-verified && cargo verus focus` (needs a Verus release on `PATH`; see its README) |
 | Lean 4 (`window.rs`) | `crates/ringmpsc/lean/scripts/check.sh --check-generated` (needs the pinned Aeneas release; see `crates/ringmpsc/lean/README.md`) |
 | WAL simulation | `cargo test -p ringwal-sim` |
+
+CI runs every layer above on each push and pull request except Quint simulation and Verus (#26), and each of its jobs is a required check on `main`:
+
+| Workflow | Job | Runs |
+|---|---|---|
+| `ci.yml` | `rust` | clippy; workspace tests; ringmpsc with `stack-ring`, with `numa` (huge pages reserved) and with debug assertions |
+| `verify.yml` | `loom` | loom tests and the loom mutation check |
+| `verify.yml` | `miri (stacked borrows)`, `miri (tree borrows)` | all five Miri test files; the threaded ones with several seeds |
+| `verify.yml` | `quint` | the five `quint verify` checks and the model-based tests |
+| `lean.yml` | `proofs` | `check.sh --check-generated` |
