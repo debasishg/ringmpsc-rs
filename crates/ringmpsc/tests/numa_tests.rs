@@ -94,7 +94,7 @@ fn test_numa_channel_fixed() {
 
     let mut values = Vec::new();
     channel.consumer().unwrap().consume_all(|item: &u64| values.push(*item));
-    values.sort();
+    values.sort_unstable();
     assert_eq!(values, vec![1, 2]);
 }
 
@@ -111,7 +111,7 @@ fn test_numa_channel_round_robin() {
 
     let mut sum = 0u64;
     channel.consumer().unwrap().consume_all(|item: &u64| sum += item);
-    assert_eq!(sum, 0 + 1 + 2 + 3);
+    assert_eq!(sum, 1 + 2 + 3);
 }
 
 #[test]
@@ -242,4 +242,86 @@ fn test_numa_channel_multithreaded() {
     let mut count = 0u64;
     channel.consumer().unwrap().consume_all(|_: &u64| count += 1);
     assert_eq!(count, 400);
+}
+
+// =============================================================================
+// Mapping length (INV-NUMA-04, #59)
+// =============================================================================
+
+#[test]
+fn test_numa_ring_of_zero_sized_items() {
+    // A zero-sized `T` needs no memory: allocation must not call `mmap` with
+    // length 0, which fails.
+    let alloc = NumaAllocator::new(NumaPolicy::Fixed(0));
+    let mut ring = Ring::<(), NumaAllocator>::new_in(Config::new(4, 1, false), alloc);
+    for _ in 0..20 {
+        ring.push(());
+    }
+    let mut count = 0;
+    ring.consume_batch(|()| count += 1);
+    assert_eq!(count, 16);
+}
+
+#[test]
+fn test_numa_allocate_zero_capacity() {
+    use ringmpsc_rs::BufferAllocator;
+    let buffer = NumaAllocator::new(NumaPolicy::Fixed(0)).allocate::<u64>(0);
+    assert_eq!(buffer.len(), 0);
+}
+
+/// Huge-page rings must return their pages when dropped. Before #59 the
+/// mapping length was rounded to the base page size, `munmap` failed with
+/// `EINVAL`, and every ring kept a whole huge page until the process exited.
+///
+/// Needs huge pages reserved (`/proc/sys/vm/nr_hugepages`). Skips otherwise,
+/// unless `RINGMPSC_REQUIRE_HUGEPAGES` is set (as in CI), when it fails.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_numa_huge_page_rings_free_their_pages_on_drop() {
+    fn meminfo(key: &str) -> Option<u64> {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        text.lines()
+            .find_map(|line| line.strip_prefix(key))?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    }
+
+    const RINGS: u64 = 4;
+    let free_before = meminfo("HugePages_Free:").expect("HugePages_Free in /proc/meminfo");
+    let reserved_before = meminfo("HugePages_Rsvd:").expect("HugePages_Rsvd in /proc/meminfo");
+    // Each ring's 512 KiB buffer fits in one huge page of 2 MiB or more.
+    if free_before - reserved_before < RINGS {
+        let message = format!(
+            "{} huge pages available, {RINGS} needed (set /proc/sys/vm/nr_hugepages)",
+            free_before - reserved_before
+        );
+        assert!(std::env::var_os("RINGMPSC_REQUIRE_HUGEPAGES").is_none(), "{message}");
+        eprintln!("skipped: {message}");
+        return;
+    }
+
+    let rings: Vec<_> = (0..RINGS)
+        .map(|_| {
+            let alloc = NumaAllocator::with_huge_pages(NumaPolicy::Fixed(0));
+            let mut ring = Ring::<u64, NumaAllocator>::new_in(Config::default(), alloc);
+            ring.push(7);
+            ring
+        })
+        .collect();
+    let free_while_held = meminfo("HugePages_Free:").expect("HugePages_Free");
+    assert!(
+        free_while_held + RINGS <= free_before,
+        "the rings should hold {RINGS} huge pages: {free_before} free before, {free_while_held} now"
+    );
+
+    drop(rings);
+    let free_after = meminfo("HugePages_Free:").expect("HugePages_Free");
+    let reserved_after = meminfo("HugePages_Rsvd:").expect("HugePages_Rsvd");
+    assert_eq!(
+        (free_after, reserved_after),
+        (free_before, reserved_before),
+        "huge pages (free, reserved) not returned after the rings were dropped"
+    );
 }

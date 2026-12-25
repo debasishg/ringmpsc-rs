@@ -547,6 +547,52 @@ macro_rules! debug_assert_numa_placement {
 pub(crate) use debug_assert_numa_placement;
 
 // =============================================================================
+// INV-NUMA-04: Mapping Length (Linux only)
+// =============================================================================
+
+/// Assert that a NUMA mapping's length is whole pages of the size mapped.
+///
+/// **Invariant**: `mmap_len` is a multiple of the page size used for the
+/// mapping (the huge page size with `MAP_HUGETLB`) and covers the buffer
+/// (INV-NUMA-04). `munmap` rejects any other length for a huge-page mapping.
+///
+/// Used in: `numa.rs` Linux `allocate_numa`
+#[allow(unused_macros)]
+macro_rules! debug_assert_numa_mapping_len {
+    ($mmap_len:expr, $page_size:expr, $total_bytes:expr) => {
+        debug_assert!(
+            $mmap_len % $page_size == 0 && $mmap_len >= $total_bytes,
+            "INV-NUMA-04 violated: mapping length {} is not whole {}-byte pages covering {} bytes",
+            $mmap_len,
+            $page_size,
+            $total_bytes
+        );
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use debug_assert_numa_mapping_len;
+
+/// Assert that `munmap` released a NUMA buffer's mapping.
+///
+/// **Invariant**: `NumaBuffer::drop` unmaps exactly the region `mmap`
+/// returned (INV-NUMA-04). A failed `munmap` means the mapping leaked (#59).
+///
+/// Used in: `numa.rs` Linux `NumaBuffer::drop`
+#[allow(unused_macros)]
+macro_rules! debug_assert_numa_unmapped {
+    ($ret:expr, $mmap_len:expr) => {
+        debug_assert!(
+            $ret == 0,
+            "INV-NUMA-04 violated: munmap of {} bytes failed: {}",
+            $mmap_len,
+            std::io::Error::last_os_error()
+        );
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use debug_assert_numa_unmapped;
+
+// =============================================================================
 // INV-DROP-01: Ring Cleanup
 // =============================================================================
 

@@ -61,6 +61,11 @@ On non-NUMA platforms (macOS, Windows), `NumaAllocator` must produce a valid buf
 
 **Verified by**: `test_numa_allocator_round_robin` in `tests/numa_tests.rs`, `debug_assert!` on counter monotonicity.
 
+### INV-NUMA-04: Mapping Length
+On Linux, a `NumaBuffer`'s mapping length is a multiple of the size of page it was mapped with: the default huge page size (`Hugepagesize` in `/proc/meminfo`) with `MAP_HUGETLB`, the base page size otherwise. It covers the buffer, and `Drop` unmaps exactly that region. A buffer of zero bytes (a zero-sized `T` or zero capacity) maps nothing and unmaps nothing. For a huge-page mapping, `munmap` rejects a length that isn't whole huge pages, so breaking this leaks the mapping (#59).
+
+**Verified by**: `test_numa_huge_page_rings_free_their_pages_on_drop` in `tests/numa_tests.rs` (Linux with huge pages reserved: `HugePages_Free` returns to its starting value), unit tests of `round_up_to_page` and `parse_huge_page_size` in `numa.rs`, `debug_assert_numa_mapping_len!` and `debug_assert_numa_unmapped!`.
+
 ## 2. Sequence Number Invariants
 
 ### INV-SEQ-01: Bounded Count
@@ -368,6 +373,7 @@ consumer: flag = 1;          fence(SeqCst);  recheck rings;  park
 | INV-CH-04 | [tla/ChannelMPSC.qnt](tla/ChannelMPSC.qnt) (`registryBound`, `noRegistrationAfterClose`, `channelClosedAfterRings`); [tests/loom_tests.rs](tests/loom_tests.rs) (`loom_register_vs_close`, `loom_register_never_exceeds_max`, on the real `Registry`; `loom_channel_closed_after_its_rings` and its stack twin, on the real channels), [tests/close_register_tests.rs](tests/close_register_tests.rs) | `invariants.rs` → `registry.rs` |
 | INV-MEM-04 | `unsafe trait` contract | N/A (proof obligation on implementor) |
 | INV-NUMA-02 | Non-Linux fallback path | `invariants.rs` → `numa.rs` non-Linux `allocate()` |
+| INV-NUMA-04 | [tests/numa_tests.rs](tests/numa_tests.rs) (huge-page leak test, Linux), `numa.rs` unit tests | `invariants.rs` → `numa.rs` Linux `allocate_numa`, `NumaBuffer::drop` |
 | INV-ALLOC-01 | [tests/allocator_tests.rs](tests/allocator_tests.rs) | `allocator.rs` → `AlignedAllocator::allocate()` |
 | INV-ALLOC-02 | Compile-time `size_of` | N/A (ZST structural) |
 | INV-INIT-01 | [tla/RingSPSC.qnt](tla/RingSPSC.qnt) (`initializedRange`), [tests/miri_tests.rs](tests/miri_tests.rs) | `invariants.rs` → `ring.rs`, `stack_ring.rs` |
