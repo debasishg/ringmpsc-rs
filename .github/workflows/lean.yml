@@ -1,19 +1,26 @@
 # Lean 4 proofs of crates/ringmpsc/src/window.rs (RINGLEAN_DESIGN.md, Phase 0).
 #
-# Runs on every push and pull request, so it can be a required check on main
+# Runs on every pull request and push to main, so it can be a required check
 # (#64): a path-filtered workflow doesn't run on other changes, and a required
 # check that never reports blocks the merge. With the caches warm it takes
 # about two minutes.
 name: lean
 
+# Pull requests and pushes to main only, as in verify.yml: one run per pull
+# request keeps each required check unambiguous.
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+# Runs on main are never cancelled, so every merge gets a complete result.
 concurrency:
   group: lean-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   # Keep in sync with `rev` in crates/ringmpsc/lean/lakefile.toml and with

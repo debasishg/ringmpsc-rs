@@ -31,9 +31,9 @@ cargo test -p ringmpsc-rs --features stack-ring --release
 cargo test -p ringmpsc-stream --release
 cargo test -p ringwal --release
 
-# Concurrency verification. CI runs all of it on every push (verify.yml), as
-# required checks on main; run it locally before pushing changes to atomics,
-# ordering or unsafe
+# Concurrency verification. CI runs all of it on every pull request
+# (verify.yml), as required checks on main; run it locally before pushing
+# changes to atomics, ordering or unsafe
 cargo test -p ringmpsc-rs --features loom,stack-ring --test loom_tests --release
 crates/ringmpsc/scripts/loom-mutation-check.sh   # each tail/head and closed-flag Release/Acquire (29) is caught by a loom test
 # Miri: the nightly CI pins (MIRI_TOOLCHAIN in .github/workflows/verify.yml)

@@ -378,7 +378,7 @@ cargo test -p ringmpsc-rs --test property_tests --features stack-ring --release
 cargo test -p ringmpsc-rs --test property_tests --features stack-ring --release
 cargo test -p ringmpsc-rs --test quint_mbt --features quint-mbt --release
 cargo test -p ringmpsc-rs --features loom,stack-ring --test loom_tests --release
-cargo +nightly miri test -p ringmpsc-rs --features stack-ring --test miri_tests
+cargo +nightly-2026-09-17 miri test -p ringmpsc-rs --features stack-ring --test miri_tests
 
 # Exhaustive safety checking (requires Quint ≥ 0.31.0 + JDK 21+)
 cd crates/ringmpsc/tla
@@ -487,7 +487,7 @@ assert_head_not_past_tail!(head, n, tail);   // always on: a head past tail read
 | Quint CLI | ≥ 0.31.0 | `quint test`, `quint run`, `quint verify` |
 | JDK | ≥ 21 | TLC backend (`quint verify --backend=tlc`) and Apalache |
 | Rust (stable) | latest | `cargo test`, property tests, MBT |
-| Rust (nightly) | latest | Miri (`cargo +nightly miri test`), `allocator-api` feature |
+| Rust (nightly) | `nightly-2026-09-17` for Miri (`MIRI_TOOLCHAIN` in `verify.yml`); any recent nightly for `allocator-api` | Miri (`cargo +nightly-2026-09-17 miri test`), `allocator-api` feature |
 | Node.js/npm | ≥ 18 | Installing Quint CLI (`npm install -g @informalsystems/quint`) |
 
 ### Adding New Invariants

@@ -1,15 +1,23 @@
-# Every push and pull request: build, lint and test all crates (release mode, per CLAUDE.md).
-# Miri, loom, Quint and the Lean proofs run elsewhere (/verify, lean.yml).
+# Every pull request and push to main: build, lint and test all crates
+# (release mode, per CLAUDE.md). verify.yml runs loom, Miri and Quint, and
+# lean.yml the Lean proofs.
 name: ci
 
+# Pull requests and pushes to main only, as in verify.yml: one run per pull
+# request keeps each required check unambiguous.
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+# Runs on main are never cancelled, so every merge gets a complete result.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always

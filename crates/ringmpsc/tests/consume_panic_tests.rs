@@ -15,7 +15,7 @@
 //!
 //! ```text
 //! cargo test -p ringmpsc-rs --features stack-ring --release --test consume_panic_tests
-//! cargo +nightly miri test -p ringmpsc-rs --features stack-ring --test consume_panic_tests
+//! cargo +nightly-2026-09-17 miri test -p ringmpsc-rs --features stack-ring --test consume_panic_tests
 //! ```
 
 use ringmpsc_rs::{Channel, Config};

@@ -165,7 +165,7 @@ Every bug that reached code so far was UB that only Miri could *confirm*. But mo
 | Lean 4 (`window.rs`) | `crates/ringmpsc/lean/scripts/check.sh --check-generated` (needs the pinned Aeneas release; see `crates/ringmpsc/lean/README.md`) |
 | WAL simulation | `cargo test -p ringwal-sim` |
 
-CI runs every layer above on each push and pull request except Quint simulation and Verus (#26), and each of its jobs is a required check on `main`:
+CI runs every layer above on each pull request and push to `main` except Quint simulation and Verus (#26), and each of its jobs is a required check on `main`:
 
 | Workflow | Job | Runs |
 |---|---|---|

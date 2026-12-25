@@ -2,7 +2,8 @@
 # Other pinned toolchains, which take precedence where they apply:
 # - verus/ringmpsc-verified/rust-toolchain.toml (Verus)
 # - Charon, for the Lean proofs: nightly-2026-09-17 (crates/ringmpsc/lean/README.md)
-# - Miri: run explicitly with `cargo +nightly miri ...`
+# - Miri: nightly-2026-09-17, run explicitly with `cargo +nightly-2026-09-17 miri ...`
+#   (MIRI_TOOLCHAIN in .github/workflows/verify.yml)
 [toolchain]
 channel = "1.100.0"
 components = ["clippy", "rustfmt"]
