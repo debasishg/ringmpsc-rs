@@ -394,7 +394,7 @@ quint run RingSPSC.qnt --main=RingSPSC --invariant=safetyInvariant
 # Exhaustive model checking via TLC (requires JDK 21+)
 quint verify RingSPSC.qnt --main=RingSPSC --invariant=safetyInvariant --backend=tlc
 
-# Model-based testing — replay spec traces against real Ring<T>
+# Model-based testing — replay spec traces against the real Ring and StackRing
 cargo test -p ringmpsc-rs --test quint_mbt --features quint-mbt --release
 ```
 

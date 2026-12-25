@@ -18,7 +18,7 @@ flowchart TB
 
     subgraph BRIDGE["2 · Bridge: does the code follow the design?"]
         direction LR
-        MBT["<b>quint-connect</b> · quint_mbt.rs<br/>replays spec traces on a<br/>one-producer Channel's Ring"]
+        MBT["<b>quint-connect</b> · quint_mbt.rs<br/>replays spec traces on a<br/>one-producer Channel's Ring<br/>and on a StackRing"]
         PT["<b>proptest</b> · property_tests.rs<br/>spec invariants, random inputs"]
         VA["<b>Verus</b> · arith.rs<br/>same bodies as ring.rs<br/>proven for every input"]
         LN["<b>Lean 4</b> · ringlean<br/>window.rs via Charon + Aeneas<br/>proven for every input"]
@@ -172,5 +172,5 @@ CI runs every layer above on each pull request and push to `main` except Quint s
 | `ci.yml` | `rust` | clippy; workspace tests; ringmpsc with `stack-ring`, with `numa` (huge pages reserved) and with debug assertions |
 | `verify.yml` | `loom` | loom tests and the loom mutation check |
 | `verify.yml` | `miri (stacked borrows)`, `miri (tree borrows)` | all five Miri test files; the threaded ones with several seeds |
-| `verify.yml` | `quint` | the five `quint verify` checks and the model-based tests |
+| `verify.yml` | `quint` | the five `quint verify` checks and the model-based tests, also with debug assertions on |
 | `lean.yml` | `proofs` | `check.sh --check-generated` |

@@ -175,7 +175,7 @@ quint verify RingSPSC.qnt --main=RingSPSC --invariant=safetyInvariant --backend=
 
 Model-based testing bridges the gap between specification and implementation. The current approach uses
 [`quint-connect`](https://crates.io/crates/quint-connect) to **automatically generate** simulation
-traces from the Quint spec and replay them against the real `Ring<T>`, with full state comparison at
+traces from the Quint spec and replay them against the real `Ring<T>` and `StackRing<T, N>`, with full state comparison at
 every step.
 
 > **Historical note**: An earlier approach used hand-crafted action sequences and manually
@@ -210,10 +210,11 @@ struct RingSPSCState {
     items_produced: i64,
 }
 
-impl State<RingSPSCDriver> for RingSPSCState {
-    fn from_driver(driver: &RingSPSCDriver) -> Result<Self> {
-        // Read from the real ring's fields, not tracked by the driver (#62).
-        let ring = driver.ring_state();
+impl<R: RingUnderTest> State<RingSPSCDriver<R>> for RingSPSCState {
+    fn from_driver(driver: &RingSPSCDriver<R>) -> Result<Self> {
+        // Read from the real ring's fields, not tracked by the driver (#62):
+        // `Ring::mbt_state` or `StackRing::mbt_state` (#82).
+        let ring = driver.ring.state();
         Ok(RingSPSCState {
             head: ring.head as i64,
             tail: ring.tail as i64,
@@ -227,12 +228,13 @@ impl State<RingSPSCDriver> for RingSPSCState {
 
 ### Driver (connects the real ring to Quint actions)
 
-> **Simplified.** The driver runs a one-producer `Channel<u64>`, so the producer's reservation
-> stays open across steps while the consumer acts. Nondeterministic choices in the spec
+> **Simplified.** The driver is generic over a test-only `RingUnderTest` trait: `HeapRing` runs a
+> one-producer `Channel<u64>`, and `StackRingTarget` drives `StackRing<u64, 4>` directly (#82). On
+> both, the producer's reservation stays open across steps while the consumer acts. Nondeterministic choices in the spec
 > (`n`, `partial`, `k`, `max`) arrive as action parameters.
 
 ```rust
-impl Driver for RingSPSCDriver {
+impl<R: RingUnderTest> Driver for RingSPSCDriver<R> {
     type State = RingSPSCState;
 
     fn step(&mut self, step: &Step) -> Result {
@@ -241,19 +243,17 @@ impl Driver for RingSPSCDriver {
 
             producerReserve(n: i64, partial: bool) => {
                 // Its length is then compared with the spec's `reserved`.
-                self.producer.reserve(n as usize, partial);
+                self.ring.reserve(n as usize, partial);
             },
 
             producerCommit => {
-                let r = self.producer.reservation.take().expect("a reservation is open");
-                assert_eq!(r.commit() as u64, self.written, "commit publishes what was written");
+                assert_eq!(self.ring.commit() as u64, self.written, "commit publishes what was written");
                 self.written = 0;
             },
 
             consumerDrain(max: i64) => {
-                let mut out = Vec::new();
-                self.consumer.consume_all_up_to(max as usize, |&item| out.push(item));
-                self.consumed(&out); // each value is the next one pushed
+                let items = self.ring.drain(max as usize);
+                self.consumed(&items); // each value is the next one written
             },
 
             // ... producerWrite, close, consumerRecv ...
@@ -284,8 +284,9 @@ fn simulation() { /* uses runtime_seed() for reproducibility */ }
     max_steps = 150
 )]
 fn simulation_deep() -> impl Driver {
-    RingSPSCDriver::default()
+    RingSPSCDriver::<HeapRing>::default()
 }
+// ... and `stack_simulation_deep` with `RingSPSCDriver::<StackRingTarget>`, the same traces
 ```
 
 ### Running MBT Tests
