@@ -15,8 +15,11 @@ Each `_spec` theorem also proves the function cannot panic: Aeneas models
 arithmetic overflow as `fail`, and `f ⦃ r => P r ⦄` means `f` returns `ok r`
 with `P r`.
 
-Premises named after `spec.md` invariants are facts the ring maintains; they
-are proved elsewhere (Verus, Quint) and assumed here.
+Premises named after `spec.md` invariants are facts the ring maintains. They
+are assumed here, with one exception: `commit_bound` proves that a commit keeps
+`tail - view ≤ cap`. Quint and Verus check them on models of the ring, and
+debug assertions check them on the ring itself; no tool proves them for the
+production code.
 
 Proof notes:
 - `omega` does not see `Usize` comparisons that come from an `if` condition;
@@ -249,5 +252,177 @@ theorem reservation_disjoint (tail head : U64) (n cap f idx len : Usize) (k : Na
   have hf := sf.2 (by rw [hd]; exact hseq)
   rw [hd] at hf
   exact windows_disjoint head.val tail.val len.val cap.val horder (by omega) i j hi hj
+
+/-! ## `request_len` -/
+
+/-- `n` capped at the capacity for a partial request; for an all-or-nothing one,
+`n` itself, or 0 if it can never fit. -/
+theorem request_len_spec (n : Usize) (part : Bool) (cap : Usize) :
+    request_len n part cap ⦃ w =>
+      w.val = (if n.val ≤ cap.val then n.val else if part then cap.val else 0) ∧
+      w.val ≤ cap.val ∧ w.val ≤ n.val ⦄ := by
+  unfold request_len
+  split
+  · rename_i h
+    have h' : cap.val < n.val := h
+    have hn : ¬ n.val ≤ cap.val := by omega
+    cases part <;> simp [spec_ok, hn]; omega
+  · rename_i h
+    have h' : ¬ cap.val < n.val := h
+    have hn : n.val ≤ cap.val := by omega
+    simp [spec_ok, hn]
+
+/-! ## `reserve_window`: the producer's whole decision -/
+
+/-- Slots a reservation takes when `space` are free: all of `want`, or what is
+free if `part`ial, or none. -/
+def takeLen (space want : Nat) (part : Bool) : Nat :=
+  if want ≤ space then want else if part then space else 0
+
+theorem takeLen_le_space (space want : Nat) (part : Bool) :
+    takeLen space want part ≤ space := by
+  unfold takeLen
+  split
+  · assumption
+  · split <;> omega
+
+theorem takeLen_le_want (space want : Nat) (part : Bool) :
+    takeLen space want part ≤ want := by
+  unfold takeLen
+  split
+  · exact Nat.le_refl _
+  · split <;> omega
+
+/-- `reserve_window` is exact: it returns `None` only when there is nothing to
+take, and otherwise a window at `tail mod cap` as long as the buffer's end
+allows. It never exceeds the free space or the contiguous run (INV-RES-01).
+
+`hview` is INV-SEQ-01 when `view` is a fresh `head`, and INV-SEQ-04 when it is
+`cached_head`. -/
+theorem reserve_window_spec (tail view : U64) (want : Usize) (part : Bool) (cap : Usize)
+    (k : Nat) (hcap : cap.val = 2 ^ k) (hview : dist tail view ≤ cap.val) :
+    reserve_window tail view want part cap ⦃ r =>
+      match r with
+      | none => takeLen (cap.val - dist tail view) want.val part = 0
+      | some (idx, len) =>
+          idx.val = tail.val % cap.val ∧ idx.val < cap.val ∧
+          idx.val + len.val ≤ cap.val ∧
+          len.val = min (takeLen (cap.val - dist tail view) want.val part)
+            (cap.val - idx.val) ∧
+          1 ≤ len.val ∧ len.val ≤ want.val ∧
+          len.val ≤ cap.val - dist tail view ⦄ := by
+  unfold reserve_window
+  step with free_space_spec tail view cap as ⟨space, hle, hspace⟩
+  have hs := hspace hview
+  have hsel : (if space ≥ want then ok want else if part then ok space else ok 0#usize)
+      ⦃ t => t.val = takeLen (cap.val - dist tail view) want.val part ⦄ := by
+    rw [← hs]
+    unfold takeLen
+    split
+    · rename_i h
+      have h' : want.val ≤ space.val := h
+      simp [spec_ok, h']
+    · rename_i h
+      have h' : ¬ want.val ≤ space.val := h
+      cases part <;> simp [spec_ok, h']
+  step with hsel as ⟨take, htake⟩
+  have hfree := takeLen_le_space (cap.val - dist tail view) want.val part
+  have hwant := takeLen_le_want (cap.val - dist tail view) want.val part
+  split
+  · rename_i h0
+    simp only [spec_ok]
+    rw [← htake, h0]
+    rfl
+  · rename_i h0
+    have hpos : 1 ≤ take.val := by
+      have : take.val ≠ 0 := fun h => h0 (UScalar.eq_of_val_eq h)
+      omega
+    step with write_window_spec tail take cap k hcap as ⟨p, hidx, hlt, hfit, hlen, hmin, hne⟩
+    have := hne hpos
+    exact ⟨hidx, hlt, hfit, by rw [hmin, htake], this, by omega, by omega⟩
+
+/-- **The reservation is safe to write.** Whichever view of `head` the window
+was decided by, it shares no buffer slot with the consumer's unread items
+`[head, tail)`: slot `idx + i` is never the slot of sequence number `head + j`.
+
+For the fast path `view` is `cached_head`, and the premises `hlag` and `hview`
+are INV-SEQ-04. For the slow path it is the `head` just loaded, and they are
+INV-SEQ-02 (`head` may have moved on since) and INV-SEQ-01. -/
+theorem reserve_window_disjoint (tail head view : U64) (want : Usize) (part : Bool)
+    (cap idx len : Usize) (k : Nat) (hcap : cap.val = 2 ^ k)
+    (hlag : view.val ≤ head.val)
+    (horder : head.val ≤ tail.val)                  -- INV-ORD-03
+    (hview : tail.val - view.val ≤ cap.val)
+    (hw : reserve_window tail view want part cap = ok (some (idx, len)))
+    (i j : Nat) (hi : i < len.val) (hj : j < tail.val - head.val) :
+    idx.val + i ≠ (head.val + j) % cap.val := by
+  have hd := dist_of_le tail view (by omega)
+  have s := reserve_window_spec tail view want part cap k hcap (by omega)
+  rw [hw, spec_ok] at s
+  obtain ⟨hidx, -, hfit, -, -, -, hfree⟩ := s
+  have hslot : idx.val + i = (tail.val + i) % cap.val := by
+    rw [← Nat.mod_add_mod, ← hidx, Nat.mod_eq_of_lt (by omega)]
+  rw [hslot]
+  exact windows_disjoint head.val tail.val len.val cap.val horder (by omega) i j hi hj
+
+/-! ## `advance_seq` -/
+
+/-- `advance_seq` is exact when the sequence number does not wrap (INV-SEQ-03). -/
+theorem advance_seq_spec (seq : U64) (n : Usize)
+    (hwrap : seq.val + n.val < UScalar.size .U64) :
+    advance_seq seq n ⦃ s => s.val = seq.val + n.val ⦄ := by
+  unfold advance_seq
+  simp only [lift, bind_ok, spec_ok]
+  have hn : (UScalar.cast .U64 n).val = n.val := by
+    rw [UScalar.cast_val_eq]
+    apply Nat.mod_eq_of_lt
+    simp only [UScalar.size] at hwrap
+    omega
+  rw [core.num.U64.wrapping_add_val_eq, hn]
+  exact Nat.mod_eq_of_lt hwrap
+
+/-- **A commit keeps the ring within capacity.** Committing `n ≤ len` slots of a
+reservation moves `tail` to at most `view + cap`. So INV-SEQ-04's bound
+(`tail - cached_head ≤ cap`, the `hview` premise) still holds for the next
+`reserve`, and INV-SEQ-01 holds for `head`, any value of it at or past `view`,
+which includes every later one.
+
+`hn` is the caller's side: `Reservation` commits only written slots, and
+`StackRing::commit` makes it a safety requirement. -/
+theorem commit_bound (tail head view : U64) (want : Usize) (part : Bool)
+    (cap idx len n : Usize) (k : Nat) (hcap : cap.val = 2 ^ k)
+    (horder : view.val ≤ tail.val)
+    (hlag : view.val ≤ head.val)
+    (hview : tail.val - view.val ≤ cap.val)
+    (hw : reserve_window tail view want part cap = ok (some (idx, len)))
+    (hn : n.val ≤ len.val)
+    (hwrap : tail.val + n.val < UScalar.size .U64) : -- INV-SEQ-03
+    advance_seq tail n ⦃ t =>
+      tail.val ≤ t.val ∧ t.val - view.val ≤ cap.val ∧ t.val - head.val ≤ cap.val ⦄ := by
+  have hd := dist_of_le tail view horder
+  have s := reserve_window_spec tail view want part cap k hcap (by omega)
+  rw [hw, spec_ok] at s
+  obtain ⟨-, -, -, -, -, -, hfree⟩ := s
+  step with advance_seq_spec tail n hwrap as ⟨t, ht⟩
+  omega
+
+/-- A bounded consume stays within the published items: `end` lies in
+`[head, tail]`, so `[head, end)` lies in `[head, tail)` (INV-INIT-01). -/
+theorem consume_end_le_tail (tail head : U64) (max avail c : Usize)
+    (horder : head.val ≤ tail.val)                  -- INV-ORD-03
+    (ha : occupancy tail head = ok avail)
+    (hc : consume_count avail max = ok c) :
+    advance_seq head c ⦃ e =>
+      e.val = head.val + c.val ∧ e.val ≤ tail.val ⦄ := by
+  have so := occupancy_val tail head
+  rw [ha, spec_ok, dist_of_le tail head horder] at so
+  have sc := consume_count_spec avail max
+  rw [hc, spec_ok] at sc
+  have hmod := Nat.mod_le (tail.val - head.val) (2 ^ UScalarTy.Usize.numBits)
+  have hle : c.val ≤ tail.val - head.val := by omega
+  have ht : tail.val < UScalar.size .U64 := by
+    simpa only [UScalar.size] using tail.hBounds
+  step with advance_seq_spec head c (by omega) as ⟨e, he⟩
+  omega
 
 end ringmpsc_rs.window

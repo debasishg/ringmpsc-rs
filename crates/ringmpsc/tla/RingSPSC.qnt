@@ -119,7 +119,8 @@ module RingSPSC {
     pure def readWindowLen(h: int, t: int): int =
         if (t <= h) 0 else min(t - h, CAPACITY - h % CAPACITY)
 
-    /// What `reserve_impl(n, partial)` does on an open ring: the producer's
+    /// What `reserve_impl(n, partial)` does on an open ring, with its sizes
+    /// from `request_len` and `reserve_window` in `window.rs`: the producer's
     /// `cached_head` afterwards, and the reservation's length (0 = `None`).
     pure def reserveOutcome(t: int, ch: int, h: int, n: int, partial: bool): (int, int) = {
         // A partial reservation never asks for more than the whole buffer.
@@ -152,7 +153,7 @@ module RingSPSC {
 
     /// INV-SEQ-04 (bound): the producer's window, published and reserved,
     /// never runs more than CAPACITY past its cached head. This is the
-    /// `hstale` premise of the Lean theorem `free_space_stale_conservative`.
+    /// `hview` premise of the Lean theorem `reserve_window_disjoint`.
     val cacheBound: bool = tl + reserved - cached_head <= CAPACITY
 
     /// INV-SEQ-01 for the reservation: the window `[tl, tl + reserved)` never

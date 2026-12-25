@@ -204,6 +204,8 @@ Implemented. Layout and setup are in `crates/ringmpsc/lean/README.md`.
 - **`scripts/check.sh`:** regenerates, proves, audits axioms, and checks the `[lean: ...]` citations in every file under `crates/ringmpsc/src/` (today `ring.rs` and `stack_ring.rs`).
 - **Mutation check:** five deliberate bugs in `window.rs` were each rejected: an off-by-one in `write_window` and in `free_space`, `write_window` ignoring `n` (the #15/#32 class), `read_window` using `<` instead of `<=` (the #17 class), and a wrong mask in `slot_index`.
 
+**Extended by #65.** `window.rs` gained `request_len`, `reserve_window` and `advance_seq`, so the decision how much to reserve and the new `tail` and `head` are computed there too. `free_space` and `write_window` became private, so the rings can't combine them in their own way. `Window.lean` now holds 21 hand-written theorems; the main new ones are `reserve_window_disjoint` (a reservation decided by a fresh or a cached `head` touches no unread slot) and `commit_bound` (a commit keeps INV-SEQ-01 and the bound in INV-SEQ-04). Seven more deliberate bugs in `window.rs` were each rejected, among them `space > 0` in place of `space >= want`, which no proof covered while that line was in `ring.rs`.
+
 What we learned:
 
 - **Charon and Aeneas ship as one release.** The macOS Aeneas release bundles `charon` and `charon-driver`, so nothing is built from source. Charon needs its own nightly (`nightly-2026-09-17`) and its own target directory (`target/charon`). It coexists with the Verus pin and the stable toolchain.
@@ -225,11 +227,17 @@ pub(crate) const fn write_window(tail: u64, n: usize, cap: usize) -> (usize, usi
 }
 ```
 
-`Ring` and `StackRing` call it and pass the result to the `unsafe` block, which is unchanged:
+Until #65, `Ring` and `StackRing` called it themselves and passed the result to the `unsafe` block, which was unchanged:
 
 ```rust
 let (idx, contiguous) = crate::window::write_window(tail, n, self.capacity());
 let slice = unsafe { std::slice::from_raw_parts_mut(self.slot(idx), contiguous) };
+```
+
+Since #65, `write_window` is private to `window.rs`. The rings call `reserve_window`, which decides how many slots to reserve and calls `write_window` for the window, and pass its result to `make_reservation`:
+
+```rust
+let (idx, len) = crate::window::reserve_window(tail, head, want, partial, cap)?;
 ```
 
 The refactor removes no `unsafe`. It changes how that `unsafe` is justified: the numbers passed into it now come from a proved function. Because the ring runs the same function that is proved, the proof is about production code.
@@ -273,14 +281,15 @@ theorem write_window_spec (tail : U64) (n cap : Usize) (k : Nat) (hcap : cap.val
 - Each `step` handles one `←` line. It proves the line can't fail and records what the line computed (`hi`, `hroom`). For the `slot_index` call it reuses the earlier `slot_index_spec` theorem, which proves that masking equals `mod` for a power-of-two `cap`.
 - `split` splits on the `if`. `simp only [spec_ok]` removes the `⦃ ⦄` wrapper, and `refine` fills the first two facts directly from `hidx` and `hlt`. `scalar_tac` proves the remaining arithmetic in both branches. The non-empty case (`1 ≤ n → 1 ≤ len`) needs `hlt`: `idx < cap` makes `room ≥ 1`.
 
-Larger theorems are built from the per-function ones. `reservation_disjoint` combines `free_space_spec` and `write_window_spec` to show that an allowed reservation never overlaps the consumer's `[head, tail)`.
+Larger theorems are built from the per-function ones. `reservation_disjoint` combines `free_space_spec` and `write_window_spec` to show that an allowed reservation never overlaps the consumer's `[head, tail)`. `reserve_window_disjoint` does the same for the whole decision, for a cached `head` as well as a fresh one.
 
 **Step 5: Check the proofs and the links.** `crates/ringmpsc/lean/scripts/check.sh` runs these in order (`/verify` and `lean.yml` run it with `--check-generated`):
 
 1. **Regenerate.** Run Charon and Aeneas again. With `--check-generated`, fail if `RingmpscRs/` as it was before the run differs from a fresh run, so a change to `window.rs` can't go unproved.
 2. **`lake build`.** Build the Aeneas Lean library (pinned in `lakefile.toml`), `RingmpscRs` and `RingLean`. Type-checking a theorem checks its proof: the tactics build a proof term and Lean's kernel re-checks it. The script also fails if the build log reports a `sorry`.
 3. **Axiom audit.** `scripts/Audit.lean` calls `collectAxioms` on every theorem in `RingLean.*`, `private` ones included. It allows only `propext`, `Classical.choice` and `Quot.sound`, which rejects `sorry` (`sorryAx`), user-declared `axiom`s and `native_decide` (`Lean.ofReduceBool`). It prints `THEOREM <name>` for each theorem that passes.
-4. **Citation check.** Every `[lean: name]` tag in `crates/ringmpsc/src/` must name one of those audited theorems. For example, `ring.rs` cites `[lean: write_window_spec, reservation_disjoint, free_space_stale_conservative]`.
+4. **Citation check.** Every `[lean: name]` tag in `crates/ringmpsc/src/` must name one of those audited theorems. For example, `ring.rs` cites `[lean: reserve_window_spec, reserve_window_disjoint]`.
+5. **Index arithmetic check.** `ring.rs` and `stack_ring.rs` may not use `wrapping_add` or `wrapping_sub`; they call `window.rs` instead.
 
 #### The overall flow
 

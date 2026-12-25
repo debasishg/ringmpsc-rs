@@ -35,9 +35,14 @@ macro_rules! debug_assert_bounded_count {
 /// Assert that `tail` is at most `capacity` past the producer's cached head.
 ///
 /// **Invariant**: `0 ≤ (tail - cached_head) ≤ capacity`. The producer only
-/// reserves within `free_space(tail, cached_head)`, so `tail` never runs more
-/// than `capacity` past its cached view of `head`. This is the `hstale`
-/// premise of the Lean theorem `free_space_stale_conservative`.
+/// reserves what `window::reserve_window` allows for `cached_head`, so `tail`
+/// never runs more than `capacity` past its cached view of `head`. This is the
+/// `hview` premise of the Lean theorem `reserve_window_disjoint`, and
+/// `commit_bound` proves that a commit keeps it.
+///
+/// Like `assert_head_not_past_tail!`, it does its own `u64` subtraction:
+/// it checks a premise of the Lean theorems, so it can't use the functions
+/// they prove.
 ///
 /// Used in: the `reserve` fast path of `Ring` and `StackRing`
 macro_rules! debug_assert_cached_head_bound {
@@ -57,7 +62,7 @@ macro_rules! debug_assert_cached_head_bound {
 /// **Invariant**: `cached_head ≤ head` (INV-SEQ-04). The cache is only ever
 /// set to a value loaded from `head`, and `head` only moves forward
 /// (INV-SEQ-02), so a stale copy is a lower bound. This is the `hlag`
-/// premise of the Lean theorem `free_space_stale_conservative`.
+/// premise of the Lean theorem `reserve_window_disjoint`.
 ///
 /// `$head` is only evaluated in debug builds, so passing a load of the
 /// consumer's `head` costs nothing in release. A `Relaxed` load is enough:
@@ -120,6 +125,14 @@ macro_rules! debug_assert_shadow_matches {
 /// slots (#14). The check compares `n` with the available count rather than
 /// `head + n` with `tail`, so an `n` large enough to wrap `head + n` around,
 /// which would move head *backwards* and re-read consumed slots, fails too.
+///
+/// It computes `tail - head` as `u64` itself rather than calling
+/// `window::occupancy`. That function assumes INV-SEQ-01, the invariant this
+/// check is here to catch broken, and casts to `usize`, which on a 32-bit
+/// target could turn a wrapped-around count into a small one that passes.
+/// The Lean proofs don't cover this check; `lean/scripts/check.sh` does not
+/// scan this file. The `should_panic` tests in `miri_tests.rs` and
+/// `stack_ring_tests.rs` do.
 ///
 /// Used in: `advance()` before updating head
 macro_rules! assert_head_not_past_tail {
