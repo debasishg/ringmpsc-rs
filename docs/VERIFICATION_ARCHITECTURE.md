@@ -172,5 +172,5 @@ CI runs every layer above on each pull request and push to `main` except Quint s
 | `ci.yml` | `rust` | clippy; workspace tests; ringmpsc with `stack-ring`, with `numa` (huge pages reserved) and with debug assertions |
 | `verify.yml` | `loom` | loom tests and the loom mutation check |
 | `verify.yml` | `miri (stacked borrows)`, `miri (tree borrows)` | all five Miri test files; the threaded ones with several seeds |
-| `verify.yml` | `quint` | the five `quint verify` checks and the model-based tests |
+| `verify.yml` | `quint` | the five `quint verify` checks and the model-based tests, also with debug assertions on |
 | `lean.yml` | `proofs` | `check.sh --check-generated` |

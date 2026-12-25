@@ -373,7 +373,6 @@ fn test_stack_ring_advance_wrapping_n_panics() {
     unsafe { ring.advance(usize::MAX) }; // 1 + MAX wraps to 0
 }
 
-
 /// Committing nothing from an open reservation publishes nothing and, in a
 /// debug build, must not trip INV-SEQ-03's wrap check on an unmoved tail
 /// (#82, found by the Quint model-based tests).

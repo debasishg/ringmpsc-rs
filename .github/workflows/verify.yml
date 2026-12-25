@@ -197,3 +197,11 @@ jobs:
       - name: model-based tests
         if: ${{ !cancelled() }}
         run: cargo test -p ringmpsc-rs --features quint-mbt --release
+
+      # The same traces with the invariants.rs debug assertions on: they
+      # caught StackRing::commit(0) tripping INV-SEQ-03 (#82).
+      - name: model-based tests with debug assertions
+        if: ${{ !cancelled() }}
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
+        run: cargo test -p ringmpsc-rs --features quint-mbt --release --test quint_mbt

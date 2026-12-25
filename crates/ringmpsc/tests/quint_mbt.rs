@@ -40,7 +40,8 @@
 //! # Reproduce a specific trace (e.g., a failing one) with a fixed seed.
 //! # NOTE: Like QUINT_VERBOSE, QUINT_SEED is checked at *runtime* by the
 //! # test driver. The `simulation` tests use `runtime_seed()` instead of
-//! # the library's compile-time `gen_random_seed()`. The other tests
+//! # the library's compile-time `gen_random_seed()`, chosen once per run so
+//! # both rings get the same one. The other tests
 //! # have seeds hardcoded in their `#[quint_run]` attribute.
 //! QUINT_SEED=42 cargo test -p ringmpsc-rs --test quint_mbt --features quint-mbt --release
 //! ```
@@ -123,14 +124,21 @@ fn is_verbose() -> bool {
 /// Falls back to a timestamp-derived seed when the env var is absent. This
 /// works around the same `option_env!` compile-time limitation that affects
 /// `QUINT_VERBOSE` in `quint-connect`'s `gen_random_seed()`.
+///
+/// The seed is chosen once per test run, so `simulation` and
+/// `stack_simulation` replay the same traces on both rings (#82).
 fn runtime_seed() -> String {
-    std::env::var("QUINT_SEED").unwrap_or_else(|_| {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before epoch")
-            .subsec_nanos();
-        format!("0x{:x}", nanos)
+    static SEED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SEED.get_or_init(|| {
+        std::env::var("QUINT_SEED").unwrap_or_else(|_| {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock before epoch")
+                .subsec_nanos();
+            format!("0x{:x}", nanos)
+        })
     })
+    .clone()
 }
 
 // =============================================================================

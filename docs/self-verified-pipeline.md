@@ -506,9 +506,9 @@ Here we summarize the key ideas:
    with `#[serde(rename)]` attributes bridging the naming gap. Deserialized from ITF traces
    **and** constructed from the real ring's fields (`Ring::mbt_state`) — `quint-connect` compares both automatically at every step.
 
-2. **Driver** (`RingSPSCDriver`): Wraps the real `Ring<u64>` and uses `quint-connect`'s `switch!`
-   macro to dispatch each Quint action (`producerWrite`, `consumerAdvance`, etc.) to the
-   corresponding `Ring<T>` operation. No invariant re-implementation needed — state comparison
+2. **Driver** (`RingSPSCDriver<R>`): Drives a real ring, the heap `Ring<u64>` or `StackRing<u64, 4>`,
+   and uses `quint-connect`'s `switch!` macro to dispatch each Quint action (`producerWrite`,
+   `consumerRecv`, etc.) to the corresponding ring operation. No invariant re-implementation needed — state comparison
    is the oracle.
 
 3. **Trace generation** (`#[quint_run]`): The macro invokes `quint run --mbt` to simulate the

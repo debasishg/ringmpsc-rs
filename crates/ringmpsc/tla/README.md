@@ -166,8 +166,8 @@ The driver:
 1. `quint-connect` invokes `quint run --mbt` to simulate the spec and produce ITF traces
 2. Since Quint 0.31.0, the Rust backend handles `--mbt` natively — faster trace generation
 3. Each trace (sequence of named actions + state snapshots) is deserialized automatically
-4. The `switch!` macro dispatches each action to the corresponding `Ring<T>` operation
-5. After each step, `quint-connect` compares the ring's state with the spec's expected state (cursors and caches are read from the ring through `Ring::mbt_state`)
+4. The `switch!` macro dispatches each action to the corresponding operation of the ring under test, `Ring<T>` or `StackRing<T, N>`
+5. After each step, `quint-connect` compares the ring's state with the spec's expected state (cursors and caches are read from the ring through `Ring::mbt_state` or `StackRing::mbt_state`)
 
 ## Quint ↔ TLA+ Mapping
 

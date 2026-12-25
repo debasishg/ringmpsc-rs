@@ -88,7 +88,7 @@ In this design they are **premises**, the equivalent of cuda-oxide's `#[launch_c
 
 - **Verus:** the protocol, for every capacity, on the verified ring
 - **Quint:** the protocol, bounded, checked with TLC
-- **Quint trace replay (MBT):** that the production `Ring` follows that protocol step by step
+- **Quint trace replay (MBT):** that the production `Ring` and `StackRing` follow that protocol step by step
 - **loom and Miri:** that the Relaxed/Acquire/Release orderings are strong enough for those facts to hold under the real memory model
 
 This is the same split cuda-oxide makes: the `requires` conditions are checked on the CPU at launch, and Lean proves each thread is safe given them.

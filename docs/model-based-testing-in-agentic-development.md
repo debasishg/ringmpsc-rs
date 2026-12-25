@@ -155,10 +155,12 @@ Actual state from Ring<T> driver:
                   ^^^^^^ divergence detected
 ```
 
-### 3.2 The Driver: Connecting Ring\<T\> to Quint Actions
+### 3.2 The Driver: Connecting the Rings to Quint Actions
 
-The `RingSPSCDriver` wraps the real `Ring<u64>` and uses `quint-connect`'s `switch!` macro
-to dispatch each Quint action to the corresponding `Ring<T>` operation.
+`RingSPSCDriver<R>` is generic over a test-only `RingUnderTest` trait, with one implementation for
+the heap `Ring<u64>` (through a one-producer `Channel`) and one for `StackRing<u64, 4>` (#82). It uses
+`quint-connect`'s `switch!` macro to dispatch each Quint action to the corresponding ring operation,
+so each test runs once per ring.
 
 > For a sketch of `Driver::step`, see
 > [FORMAL_VERIFICATION_WORKFLOW.md §3 — Driver](FORMAL_VERIFICATION_WORKFLOW.md#driver-connects-the-real-ring-to-quint-actions).
@@ -190,12 +192,12 @@ The primary simulation test uses a **runtime seed** so that `QUINT_SEED` can be 
 ```rust
 // crates/ringmpsc/tests/quint_mbt.rs
 
-#[test]
-fn simulation() {
-    let driver = RingSPSCDriver::default();
+// Generic over the ring: `simulation` runs it with `HeapRing` (the heap
+// `Ring`), `stack_simulation` with `StackRingTarget` (`StackRing<u64, 4>`).
+fn run_simulation<R: RingUnderTest>(test_name: &str) {
     let seed = runtime_seed();
     let config = quint_connect::runner::Config {
-        test_name: "simulation".to_string(),
+        test_name: test_name.to_string(),
         gen_config: quint_connect::runner::RunConfig {
             spec: "tla/RingSPSC.qnt".to_string(),
             main: Some("RingSPSC".to_string()),
@@ -206,7 +208,7 @@ fn simulation() {
             seed,
         },
     };
-    if let Err(err) = quint_connect::runner::run_test(driver, config) {
+    if let Err(err) = quint_connect::runner::run_test(RingSPSCDriver::<R>::default(), config) {
         panic!("{}", err);
     }
 }
@@ -217,14 +219,19 @@ The `runtime_seed()` helper works around a `quint-connect` limitation where `opt
 ```rust
 // crates/ringmpsc/tests/quint_mbt.rs
 
+// Chosen once per run, so both rings replay the same traces.
 fn runtime_seed() -> String {
-    std::env::var("QUINT_SEED").unwrap_or_else(|_| {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before epoch")
-            .subsec_nanos();
-        format!("0x{:x}", nanos)
+    static SEED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SEED.get_or_init(|| {
+        std::env::var("QUINT_SEED").unwrap_or_else(|_| {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock before epoch")
+                .subsec_nanos();
+            format!("0x{:x}", nanos)
+        })
     })
+    .clone()
 }
 ```
 

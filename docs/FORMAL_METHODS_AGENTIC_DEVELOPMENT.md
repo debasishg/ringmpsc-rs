@@ -350,7 +350,7 @@ The `#[quint_run]` macro invokes `quint run --mbt` to produce ITF traces with ac
 then replays each trace against the real `Ring<T>` implementation with state comparison at every step.
 
 ```bash
-# Run all automated MBT tests (generates traces + replays against Ring<T>)
+# Run all automated MBT tests (generates traces + replays against Ring<T> and StackRing)
 cargo test -p ringmpsc-rs --test quint_mbt --features quint-mbt --release
 
 # With verbose trace output (shows actions & state at each step)
@@ -369,7 +369,7 @@ QUINT_SEED=42 cargo test -p ringmpsc-rs --test quint_mbt --features quint-mbt --
 
 **Architecture:**
 ```
-RingSPSC.qnt ──▶ quint run --mbt ──▶ ITF traces ──▶ quint-connect Driver ──▶ Ring<T>
+RingSPSC.qnt ──▶ quint run --mbt ──▶ ITF traces ──▶ quint-connect Driver ──▶ Ring<T>, StackRing
  (spec)           (simulation)        (states +      (action dispatch +       (real impl)
                                       actions)       state comparison)
 ```
