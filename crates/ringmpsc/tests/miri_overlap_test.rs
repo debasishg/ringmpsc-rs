@@ -9,10 +9,10 @@
 //!
 //! ```text
 //! MIRIFLAGS="-Zmiri-preemption-rate=0.1" \
-//!   cargo +nightly miri test --test miri_overlap_test
+//!   cargo +nightly-2026-09-17 miri test --test miri_overlap_test
 //!
 //! MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-preemption-rate=0.1" \
-//!   cargo +nightly miri test --test miri_overlap_test
+//!   cargo +nightly-2026-09-17 miri test --test miri_overlap_test
 //! ```
 
 use ringmpsc_rs::{Channel, Config, Consumer};

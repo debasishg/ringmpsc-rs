@@ -1,39 +1,26 @@
 # Lean 4 proofs of crates/ringmpsc/src/window.rs (RINGLEAN_DESIGN.md, Phase 0).
 #
-# Runs only when the ringmpsc sources (the proved code and every file whose
-# Safety comments can cite the proofs), the crate or workspace manifest, the
-# lockfile, or the Lean project change. Do not make this a required check:
-# path-filtered workflows don't run on other pushes, so a required check would
-# never report.
+# Runs on every pull request and push to main, so it can be a required check
+# (#64): a path-filtered workflow doesn't run on other changes, and a required
+# check that never reports blocks the merge. With the caches warm it takes
+# about two minutes.
 name: lean
 
+# Pull requests and pushes to main only, as in verify.yml: one run per pull
+# request keeps each required check unambiguous.
 on:
   push:
-    paths:
-      # check.sh checks [lean: ...] citations in every file under src/.
-      - crates/ringmpsc/src/**
-      - crates/ringmpsc/Cargo.toml
-      # Charon builds the crate and its dependencies with its own nightly.
-      - Cargo.toml
-      - Cargo.lock
-      - crates/ringmpsc/lean/**
-      - .github/workflows/lean.yml
+    branches: [main]
   pull_request:
-    # Same list as push.
-    paths:
-      # check.sh checks [lean: ...] citations in every file under src/.
-      - crates/ringmpsc/src/**
-      - crates/ringmpsc/Cargo.toml
-      # Charon builds the crate and its dependencies with its own nightly.
-      - Cargo.toml
-      - Cargo.lock
-      - crates/ringmpsc/lean/**
-      - .github/workflows/lean.yml
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+# Runs on main are never cancelled, so every merge gets a complete result.
 concurrency:
   group: lean-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   # Keep in sync with `rev` in crates/ringmpsc/lean/lakefile.toml and with

@@ -635,7 +635,7 @@ cargo test -p ringmpsc-rs --features loom,stack-ring \
     --test loom_tests --release
 
 # Miri: undefined behavior detection  
-cargo +nightly miri test -p ringmpsc-rs --features stack-ring --test miri_tests
+cargo +nightly-2026-09-17 miri test -p ringmpsc-rs --features stack-ring --test miri_tests
 ```
 
 ---

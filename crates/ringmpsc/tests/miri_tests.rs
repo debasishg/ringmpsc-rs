@@ -1,6 +1,6 @@
 //! Miri-compatible tests for detecting undefined behavior.
 //!
-//! Run with: `cargo +nightly miri test -p ringmpsc-rs --features stack-ring --test miri_tests`
+//! Run with: `cargo +nightly-2026-09-17 miri test -p ringmpsc-rs --features stack-ring --test miri_tests`
 //! (`stack-ring` enables the `StackRing` / `StackChannel` tests at the end of the file.)
 //!
 //! Miri is an interpreter for Rust's MIR that detects undefined behavior:

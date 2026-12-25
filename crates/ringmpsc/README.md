@@ -206,7 +206,7 @@ cargo test -p ringmpsc-rs --release --test property_tests
 cargo test -p ringmpsc-rs --features loom,stack-ring --test loom_tests --release
 
 # Undefined behavior detection (miri)
-cargo +nightly miri test -p ringmpsc-rs --features stack-ring --test miri_tests
+cargo +nightly-2026-09-17 miri test -p ringmpsc-rs --features stack-ring --test miri_tests
 
 # Model-based testing (Quint spec traces replayed against Ring<T>)
 cargo test -p ringmpsc-rs --test quint_mbt --features quint-mbt --release
