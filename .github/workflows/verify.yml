@@ -146,6 +146,13 @@ jobs:
         working-directory: crates/ringmpsc/tla
         run: quint verify ChannelMPSCLiveness.qnt --main=ChannelMPSCLiveness --temporal=committedItemsConsumed --backend=tlc
 
+      # `quint run` downloads its Rust evaluator into ~/.quint on first use.
+      # The model-based tests start several `quint run`s at once, and on a
+      # fresh runner they race on that download (EEXIST), so install it first.
+      - name: Install Quint's evaluator
+        working-directory: crates/ringmpsc/tla
+        run: quint run RingSPSC.qnt --main=RingSPSC --max-samples=1 --out-itf="$RUNNER_TEMP/warmup.itf.json"
+
       # Replays traces Quint generates from RingSPSC.qnt against the real ring.
       - name: model-based tests
         run: cargo test -p ringmpsc-rs --features quint-mbt --release
