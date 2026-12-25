@@ -373,3 +373,27 @@ fn test_stack_ring_advance_wrapping_n_panics() {
     unsafe { ring.advance(usize::MAX) }; // 1 + MAX wraps to 0
 }
 
+
+/// Committing nothing from an open reservation publishes nothing and, in a
+/// debug build, must not trip INV-SEQ-03's wrap check on an unmoved tail
+/// (#82, found by the Quint model-based tests).
+#[test]
+fn test_stack_ring_commit_zero_publishes_nothing() {
+    let ring = StackRing::<u64, 4>::new();
+    // Safety: single-threaded, so this is the ring's only producer and
+    // consumer (INV-SW-01, INV-SW-02). commit(0) needs no written slots, and
+    // the item committed later is written first (INV-INIT-01).
+    unsafe {
+        let (_, len) = ring.reserve(2).expect("an empty ring has room");
+        assert_eq!(len, 2);
+        ring.commit(0);
+        assert!(ring.is_empty(), "commit(0) publishes nothing");
+
+        let (ptr, _) = ring.reserve(1).expect("still room");
+        ptr.write(7);
+        ring.commit(1);
+        let mut got = Vec::new();
+        assert_eq!(ring.consume_batch(|&x| got.push(x)), 1);
+        assert_eq!(got, [7]);
+    }
+}

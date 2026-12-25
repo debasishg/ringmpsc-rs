@@ -175,7 +175,7 @@ quint verify RingSPSC.qnt --main=RingSPSC --invariant=safetyInvariant --backend=
 
 Model-based testing bridges the gap between specification and implementation. The current approach uses
 [`quint-connect`](https://crates.io/crates/quint-connect) to **automatically generate** simulation
-traces from the Quint spec and replay them against the real `Ring<T>`, with full state comparison at
+traces from the Quint spec and replay them against the real `Ring<T>` and `StackRing<T, N>`, with full state comparison at
 every step.
 
 > **Historical note**: An earlier approach used hand-crafted action sequences and manually

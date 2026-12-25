@@ -490,6 +490,50 @@ impl<T, const N: usize> StackRing<T, N> {
         head
     }
 
+    /// The ring's own cursors, caches and private copies, read from the
+    /// fields themselves, for the Quint model-based tests
+    /// (`tests/quint_mbt.rs`, #82). Not part of the public API.
+    ///
+    /// # Safety
+    ///
+    /// No producer call and no consumer call on this ring may run during
+    /// this one: the caches and copies are plain cells that only the
+    /// producer (INV-SW-01) or only the consumer (INV-SW-02) may access.
+    /// An open reservation is fine.
+    #[cfg(feature = "quint-mbt")]
+    #[doc(hidden)]
+    #[must_use]
+    pub unsafe fn mbt_state(&self) -> crate::RingMbtState {
+        // Safety: no producer or consumer call is running (this function's
+        // contract), so nothing else accesses the four cells (INV-SW-01,
+        // INV-SW-02).
+        let read = |cell: &crate::sync::UnsafeCell<u64>| cell.with(|p| unsafe { *p });
+        crate::RingMbtState {
+            head: self.head.load(Ordering::Acquire),
+            tail: self.tail.load(Ordering::Acquire),
+            cached_head: read(&self.cached_head),
+            cached_tail: read(&self.cached_tail),
+            producer_tail: read(&self.tail_shadow),
+            consumer_head: read(&self.head_shadow),
+        }
+    }
+
+    /// [`reserve_up_to`](Self::reserve_up_to), which batch `send` uses,
+    /// exposed only to the Quint model-based tests (`tests/quint_mbt.rs`) so
+    /// they drive the real partial path. Not part of the public API.
+    ///
+    /// # Safety
+    ///
+    /// Same as [`reserve`](Self::reserve): the caller must follow the
+    /// [producer contract](StackRing#producer-contract) (INV-SW-01).
+    #[cfg(feature = "quint-mbt")]
+    #[doc(hidden)]
+    #[inline]
+    pub unsafe fn mbt_reserve_up_to(&self, n: usize) -> Option<(*mut T, usize)> {
+        // Safety: forwarded from this function's own contract (INV-SW-01).
+        unsafe { self.reserve_up_to(n) }
+    }
+
     /// The body of `reserve` (`partial = false`: all `n` slots or `None`)
     /// and `reserve_up_to` (`partial = true`: up to `n`).
     /// `window::reserve_window` makes the whole decision, by the cached head
@@ -580,6 +624,12 @@ impl<T, const N: usize> StackRing<T, N> {
     /// ```
     #[inline]
     pub unsafe fn commit(&self, n: usize) {
+        if n == 0 {
+            // Nothing to publish: no tail store, as in `Reservation::commit`.
+            // `debug_assert_no_wrap!` would also take an unmoved tail for a
+            // wrap (#82).
+            return;
+        }
         // Safety: the caller is the producer (this function's
         // contract, INV-SW-01): it alone reads and writes its copy of
         // tail (INV-SEQ-05).

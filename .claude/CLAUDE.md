@@ -132,7 +132,7 @@ Pedantic baseline. Workspace `Cargo.toml` allows: `cast_possible_truncation`, `c
 |------|-------|--------|
 | `stack-ring` | ringmpsc-rs | `StackRing`/`StackChannel` — inline buffer, compile-time capacity. Was 2.1× faster than heap for SPSC on M1 (`a2affaf`). With #60's benchmark method (checksummed consumers, untimed startup), stack leads SPSC on both machines (M1 1.43×, M5 Pro 1.08×). On M1 it also leads at 2P and 4P; on M5 Pro heap leads there by 6–8%. Both machines are level at 8P (README) |
 | `loom` | ringmpsc-rs | `Ring`, `StackRing`, `Channel` and the metrics use loom's atomics and cells (`src/sync.rs`), so the loom tests run the real code. Loom types only work inside `loom::model`: use it with `--test loom_tests` only |
-| `quint-mbt` | ringmpsc-rs | Model-based tests driven by Quint spec + ITF traces |
+| `quint-mbt` | ringmpsc-rs | Model-based tests: Quint ITF traces replayed against `Ring` and `StackRing`. Turns on `stack-ring` |
 | `allocator-api` | ringmpsc-rs | Nightly custom allocator API (`cargo +nightly test ... --features allocator-api`; the pinned stable toolchain rejects it) |
 | `numa` | ringmpsc-rs | NUMA-aware allocation via `libc` |
 

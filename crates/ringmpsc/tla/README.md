@@ -155,7 +155,7 @@ Both backends use the same `.qnt` specs as input. Use them together for compleme
 ## Model-Based Testing
 
 The [quint_mbt.rs](../tests/quint_mbt.rs) driver uses `quint-connect` v0.1.1 to
-automatically generate traces from the Quint spec and replay them against the real `Ring<T>`:
+automatically generate traces from the Quint spec and replay them against the real `Ring<T>` and `StackRing<T, N>` (#82), each test once per ring:
 
 ```bash
 # Run model-based tests (automated trace generation via quint run --mbt)

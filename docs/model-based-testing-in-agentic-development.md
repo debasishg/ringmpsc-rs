@@ -132,7 +132,7 @@ This is strictly stronger: it catches not only invariant violations but also cas
 
 The `RingSPSCState` struct mirrors the Quint state variables and is both deserialized from ITF
 traces **and** constructed from the driver. Since #62 the cursors and caches are read from the real ring
-(`Ring::mbt_state`, only with the `quint-mbt` feature); earlier drivers compared the model with counters
+(`Ring::mbt_state`, and since #82 `StackRing::mbt_state` for the same traces on the stack ring, only with the `quint-mbt` feature); earlier drivers compared the model with counters
 they updated themselves, so a cache that was never refreshed went unnoticed. After each step, `quint-connect`
 compares both automatically — no hand-written invariant check is needed.
 

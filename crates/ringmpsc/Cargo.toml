@@ -22,8 +22,9 @@ workspace = true
 loom = ["dep:loom"]
 # Enable stack-allocated ring buffer variants (StackRing, StackChannel)
 stack-ring = []
-# Enable Quint model-based testing (cargo test --features quint-mbt)
-quint-mbt = ["dep:quint-connect", "dep:itf", "dep:serde", "dep:anyhow"]
+# Enable Quint model-based testing (cargo test --features quint-mbt). Turns
+# on stack-ring, so the traces replay against StackRing as well as Ring (#82).
+quint-mbt = ["stack-ring", "dep:quint-connect", "dep:itf", "dep:serde", "dep:anyhow"]
 # Enable nightly std::alloc::Allocator bridge (requires nightly Rust)
 allocator-api = []
 # Enable NUMA-aware ring buffer allocation (Linux: libc mbind, others: fallback)

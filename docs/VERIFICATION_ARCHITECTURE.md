@@ -18,7 +18,7 @@ flowchart TB
 
     subgraph BRIDGE["2 · Bridge: does the code follow the design?"]
         direction LR
-        MBT["<b>quint-connect</b> · quint_mbt.rs<br/>replays spec traces on a<br/>one-producer Channel's Ring"]
+        MBT["<b>quint-connect</b> · quint_mbt.rs<br/>replays spec traces on a<br/>one-producer Channel's Ring<br/>and on a StackRing"]
         PT["<b>proptest</b> · property_tests.rs<br/>spec invariants, random inputs"]
         VA["<b>Verus</b> · arith.rs<br/>same bodies as ring.rs<br/>proven for every input"]
         LN["<b>Lean 4</b> · ringlean<br/>window.rs via Charon + Aeneas<br/>proven for every input"]

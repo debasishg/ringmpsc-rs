@@ -618,7 +618,7 @@ quint verify RingSPSC.qnt --main=RingSPSC \
 # ═══════════════════════════════════════════════════════════════
 cd ../../..
 
-# Model-based testing (quint-connect: auto-generated Quint traces → Ring<T>)
+# Model-based testing (quint-connect: auto-generated Quint traces → Ring<T> and StackRing)
 cargo test -p ringmpsc-rs --test quint_mbt \
     --features quint-mbt --release
 
